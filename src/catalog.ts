@@ -21,6 +21,7 @@ const STANDARD_EFFORTS: readonly string[] = ["off", "low", "medium", "high", "xh
 export const COMMAND_CODE_GO_MODELS: CommandCodeGoModel[] = GENERATED_MODELS;
 
 const ALIAS_PREFIXES = [
+  "amazon/",
   "deepseek/",
   "google/",
   "zai-org/",

@@ -6,7 +6,7 @@
  */
 
 import { hasApiKey, resolveApiKey } from "./src/auth.js";
-import { COMMAND_CODE_GO_MODELS, preferredCompactionModelId, registerCatalogModels } from "./src/catalog.js";
+import { preferredCompactionModelId, registerCatalogModels } from "./src/catalog.js";
 import { loadCachedCatalog, refreshCatalog } from "./src/dynamic-catalog.js";
 import { clampMaxTokens } from "./src/protocol.js";
 import { fetchUsageOverview } from "./src/quota.js";
@@ -67,8 +67,9 @@ function toProviderModelConfig(model: CommandCodeGoModel): ProviderModelConfig {
 }
 
 export function createProviderConfig(): ProviderConfig {
-  registerCatalogModels(loadCachedCatalog());
-  const initialModels = loadCachedCatalog().map(toProviderModelConfig);
+  const cached = loadCachedCatalog();
+  registerCatalogModels(cached);
+  const initialModels = cached.map(toProviderModelConfig);
   const apiKey = resolveApiKey();
 
   return {
@@ -136,11 +137,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       handler: async (_args: string, ctx: ExtensionContext) => {
         const keyPresent = hasApiKey();
         const activeModel = ctx.model?.provider === PROVIDER_ID ? ctx.model.id : "none";
+        const models = loadCachedCatalog();
         const message = [
           `Provider: ${PROVIDER_NAME} (${PROVIDER_ID})`,
           `Gateway: ${GATEWAY_BASE_URL}`,
           `CLI version header: ${getCliVersion()}`,
-          `Models available: ${COMMAND_CODE_GO_MODELS.length}`,
+          `Models available: ${models.length}`,
           `API key configured: ${keyPresent ? "Yes" : "No (set COMMANDCODE_API_KEY or command-code-go-api-keys file)"}`,
           `Active model: ${activeModel}`,
         ].join("\n");
@@ -156,9 +158,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     pi.registerCommand("commandcode-go-models", {
       description: "List all models supported by Command Code Go plan",
       handler: async (_args: string, ctx: ExtensionContext) => {
+        const models = loadCachedCatalog();
         const lines = [
-          `Command Code Go Models (${COMMAND_CODE_GO_MODELS.length} available):`,
-          ...COMMAND_CODE_GO_MODELS.map(
+          `Command Code Go Models (${models.length} available):`,
+          ...models.map(
             (m) =>
               `- ${m.id} (${m.name}) | ctx: ${(m.contextWindow / 1000).toFixed(0)}k | out: ${(m.maxTokens / 1000).toFixed(0)}k | reasoning: ${m.reasoning ? "yes" : "no"}`
           ),
@@ -245,9 +248,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       description: "Auto-refresh model catalog from Command Code upstream",
       handler: async (_args: string, ctx: ExtensionContext) => {
         ctx.ui?.notify("Checking for new Command Code models upstream...", "info");
-        const { models, newCount } = await refreshCatalog(true);
-        const msg = newCount > 0
-          ? `Found ${newCount} new model(s)! Total catalog: ${models.length} models.`
+        const { models, newCount, removedCount } = await refreshCatalog(true);
+        const changes: string[] = [];
+        if (newCount > 0) changes.push(`+${newCount} new`);
+        if (removedCount > 0) changes.push(`-${removedCount} removed`);
+        const msg = changes.length > 0
+          ? `Catalog updated (${changes.join(", ")}). Total catalog: ${models.length} models.`
           : `Catalog is up to date (${models.length} models available).`;
         ctx.ui?.notify(msg, "info");
       },

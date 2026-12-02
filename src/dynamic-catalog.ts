@@ -11,8 +11,8 @@ const DEFAULT_MODELS_URL = "https://api.commandcode.ai/provider/v1/models?view=c
 const TIMEOUT_MS = 20_000;
 /** Catalog tier whose rows the $1/mo Go plan may actually run. */
 const GO_PLAN = "individual-go";
-/** Cache layout marker: older versions held stale plan/metadata rows, so they are discarded. */
-const CACHE_VERSION = 4;
+/** Cache layout marker: older versions held stale/unpruned rows, so they are discarded. */
+const CACHE_VERSION = 5;
 
 const KNOWN_EFFORTS: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -30,11 +30,22 @@ interface RawCatalogModel {
   maxOutputTokens?: number | null;
   inputModalities?: string[];
   reasoningEfforts?: string[] | null;
-  pricing?: { inputCost?: number; outputCost?: number; cacheReadCost?: number };
+  pricing?: {
+    inputCost?: number;
+    outputCost?: number;
+    cacheReadCost?: number;
+    contextTiers?: Array<{ maxContext?: unknown; rates?: Record<string, unknown> }>;
+  };
   display?: { label?: string };
 }
 
-function getCachePath(): string {
+export interface RefreshCatalogOptions {
+  cachePath?: string;
+  fetchImpl?: typeof fetch;
+}
+
+function getCachePath(override?: string): string {
+  if (override) return override;
   const agentDir = join(homedir(), ".omp", "agent");
   if (!existsSync(agentDir)) {
     try {
@@ -58,27 +69,29 @@ function isModel(value: unknown): value is CommandCodeGoModel {
   );
 }
 
-export function loadCachedCatalog(): CommandCodeGoModel[] {
-  const cachePath = getCachePath();
+function readValidCache(cachePath: string): CommandCodeGoModel[] | undefined {
   try {
-    if (existsSync(cachePath)) {
-      const parsed: unknown = JSON.parse(readFileSync(cachePath, "utf-8"));
-      if (isRecord(parsed) && parsed.version === CACHE_VERSION && Array.isArray(parsed.models)) {
-        const models = parsed.models.filter(isModel);
-        if (models.length > 0) return models;
-      }
+    if (!existsSync(cachePath)) return undefined;
+    const parsed: unknown = JSON.parse(readFileSync(cachePath, "utf-8"));
+    if (isRecord(parsed) && parsed.version === CACHE_VERSION && Array.isArray(parsed.models)) {
+      const models = parsed.models.filter(isModel);
+      if (models.length > 0) return models;
     }
   } catch {
     // Ignore cache read errors
   }
-  return COMMAND_CODE_GO_MODELS;
+  return undefined;
 }
 
-export function saveCachedCatalog(models: CommandCodeGoModel[]): void {
-  const cachePath = getCachePath();
+export function loadCachedCatalog(cachePath?: string): CommandCodeGoModel[] {
+  return readValidCache(getCachePath(cachePath)) ?? COMMAND_CODE_GO_MODELS;
+}
+
+export function saveCachedCatalog(models: CommandCodeGoModel[], cachePath?: string): void {
+  const target = getCachePath(cachePath);
   try {
     const payload: CachedCatalogFile = { version: CACHE_VERSION, models };
-    writeFileSync(cachePath, JSON.stringify(payload, null, 2), "utf-8");
+    writeFileSync(target, JSON.stringify(payload, null, 2), "utf-8");
   } catch {
     // Ignore cache write errors
   }
@@ -103,13 +116,39 @@ function toEfforts(raw: RawCatalogModel): string[] {
   return [...seen];
 }
 
+function rate(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function toTiers(pricing: RawCatalogModel["pricing"]): ModelCost["tiers"] {
+  const upstream = pricing?.contextTiers;
+  if (!Array.isArray(upstream)) return undefined;
+  const tiers: NonNullable<ModelCost["tiers"]>[number][] = [];
+  for (let i = 0; i < upstream.length; i++) {
+    const step = upstream[i];
+    if (typeof step?.maxContext !== "number") continue;
+    const above = upstream[i + 1]?.rates ?? step.rates;
+    if (!above) continue;
+    tiers.push({
+      inputTokensAbove: step.maxContext,
+      input: rate(above.inputCost),
+      output: rate(above.outputCost),
+      cacheRead: rate(above.cacheReadCost),
+      cacheWrite: rate(above.cacheWriteCost),
+    });
+  }
+  return tiers.length > 0 ? tiers : undefined;
+}
+
 function toCost(raw: RawCatalogModel): ModelCost {
   const pricing = raw.pricing ?? {};
+  const tiers = toTiers(pricing);
   return {
-    input: typeof pricing.inputCost === "number" ? pricing.inputCost : 0,
-    output: typeof pricing.outputCost === "number" ? pricing.outputCost : 0,
-    cacheRead: typeof pricing.cacheReadCost === "number" ? pricing.cacheReadCost : 0,
+    input: rate(pricing.inputCost),
+    output: rate(pricing.outputCost),
+    cacheRead: rate(pricing.cacheReadCost),
     cacheWrite: 0,
+    ...(tiers ? { tiers } : {}),
   };
 }
 
@@ -124,9 +163,13 @@ function toDynamicModel(raw: RawCatalogModel): CommandCodeGoModel | undefined {
 
   const efforts = toEfforts(raw);
   const contextWindow =
-    typeof raw.context_length === "number" && raw.context_length > 0 ? raw.context_length : 1_000_000;
+    typeof raw.context_length === "number" && Number.isFinite(raw.context_length) && raw.context_length > 0
+      ? raw.context_length
+      : 1_000_000;
   const declaredMax =
-    typeof raw.maxOutputTokens === "number" ? raw.maxOutputTokens : MAX_OUTPUT_TOKENS;
+    typeof raw.maxOutputTokens === "number" && Number.isFinite(raw.maxOutputTokens) && raw.maxOutputTokens > 0
+      ? raw.maxOutputTokens
+      : MAX_OUTPUT_TOKENS;
   const modalities = Array.isArray(raw.inputModalities)
     ? raw.inputModalities.filter((m) => m === "text" || m === "image")
     : [];
@@ -149,35 +192,45 @@ function toDynamicModel(raw: RawCatalogModel): CommandCodeGoModel | undefined {
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
-/** True when the cached catalog was written recently enough to skip a fetch. */
-function cacheIsFresh(): boolean {
+/** True when a current-version cache file exists and is within the TTL window. */
+function cacheIsFresh(cachePath: string): boolean {
   try {
-    const stats = statSync(getCachePath());
-    return Date.now() - stats.mtimeMs < CACHE_TTL_MS;
+    const stats = statSync(cachePath);
+    if (Date.now() - stats.mtimeMs >= CACHE_TTL_MS) return false;
+    return readValidCache(cachePath) !== undefined;
   } catch {
     return false;
   }
 }
 
 /**
- * Fetches the authoritative catalog, keeping only models the Go plan can run.
- * Static entries win on collision so curated metadata survives; cached dynamic
- * rows from earlier refreshes are preserved. Pass `force` to bypass the TTL.
+ * Fetches the authoritative upstream Go-plan catalog and replaces the cached
+ * list so added models appear and delisted models are pruned. Network errors or
+ * empty/malformed payloads fall back to the existing cache without overwriting
+ * it. Pass `force` to bypass the TTL.
  */
-export async function refreshCatalog(force = false): Promise<{
+export async function refreshCatalog(
+  force = false,
+  options: RefreshCatalogOptions = {},
+): Promise<{
   models: CommandCodeGoModel[];
   newCount: number;
+  removedCount: number;
 }> {
+  const cachePath = getCachePath(options.cachePath);
+  const fetchImpl = options.fetchImpl ?? fetch;
   const apiKey = resolveApiKey();
 
-  if (!force && cacheIsFresh()) {
-    const cached = loadCachedCatalog();
+  if (!force && cacheIsFresh(cachePath)) {
+    const cached = loadCachedCatalog(cachePath);
     registerCatalogModels(cached);
-    return { models: cached, newCount: 0 };
+    return { models: cached, newCount: 0, removedCount: 0 };
   }
 
+  const previous = loadCachedCatalog(cachePath);
+
   try {
-    const res = await fetch(DEFAULT_MODELS_URL, {
+    const res = await fetchImpl(DEFAULT_MODELS_URL, {
       headers: {
         accept: "application/json",
         "x-command-code-version": getCliVersion(),
@@ -188,47 +241,45 @@ export async function refreshCatalog(force = false): Promise<{
     });
 
     if (!res.ok) {
-      return { models: loadCachedCatalog(), newCount: 0 };
+      return { models: previous, newCount: 0, removedCount: 0 };
     }
 
     const payload: unknown = await res.json();
     if (!isRecord(payload) || !Array.isArray(payload.data)) {
-      return { models: loadCachedCatalog(), newCount: 0 };
+      return { models: previous, newCount: 0, removedCount: 0 };
     }
 
-    const currentModels = new Map<string, CommandCodeGoModel>();
-    const registered = new Set<string>();
-    for (const model of COMMAND_CODE_GO_MODELS) {
-      currentModels.set(model.id, model);
-      registered.add(model.id.toLowerCase());
-      if (model.wireId) registered.add(model.wireId.toLowerCase());
-      registered.add(cleanModelId(model.id).toLowerCase());
-    }
-    for (const model of loadCachedCatalog()) {
-      if (currentModels.has(model.id)) continue;
-      currentModels.set(model.id, model);
-      registered.add(model.id.toLowerCase());
-      if (model.wireId) registered.add(model.wireId.toLowerCase());
-    }
-
-    let newCount = 0;
+    const liveModels: CommandCodeGoModel[] = [];
+    const liveIds = new Set<string>();
     for (const entry of payload.data) {
       if (!isRecord(entry)) continue;
       const model = toDynamicModel(entry as unknown as RawCatalogModel);
       if (!model) continue;
-      if (registered.has(model.id.toLowerCase()) || currentModels.has(model.id)) continue;
-      if (model.wireId && registered.has(model.wireId.toLowerCase())) continue;
-      currentModels.set(model.id, model);
-      registered.add(model.id.toLowerCase());
-      if (model.wireId) registered.add(model.wireId.toLowerCase());
-      newCount++;
+      const key = model.id.toLowerCase();
+      if (liveIds.has(key)) continue;
+      liveIds.add(key);
+      liveModels.push(model);
     }
 
-    const merged = Array.from(currentModels.values());
-    registerCatalogModels(merged);
-    saveCachedCatalog(merged);
-    return { models: merged, newCount };
+    // Never wipe the catalog if upstream returns an unexpectedly empty list.
+    if (liveModels.length === 0) {
+      return { models: previous, newCount: 0, removedCount: 0 };
+    }
+
+    const previousIds = new Set(previous.map((m) => m.id.toLowerCase()));
+    let newCount = 0;
+    for (const key of liveIds) {
+      if (!previousIds.has(key)) newCount++;
+    }
+    let removedCount = 0;
+    for (const key of previousIds) {
+      if (!liveIds.has(key)) removedCount++;
+    }
+
+    registerCatalogModels(liveModels);
+    saveCachedCatalog(liveModels, cachePath);
+    return { models: liveModels, newCount, removedCount };
   } catch {
-    return { models: loadCachedCatalog(), newCount: 0 };
+    return { models: previous, newCount: 0, removedCount: 0 };
   }
 }
