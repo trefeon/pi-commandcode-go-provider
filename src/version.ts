@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Last known upstream `command-code` CLI version; bumped daily by CI (scripts/sync-cli-version.ts). */
-export const FALLBACK_CLI_VERSION = "1.94.0";
+export const FALLBACK_CLI_VERSION = "1.95.0";
 
 export const NPM_LATEST_URL = "https://registry.npmjs.org/command-code/latest";
 const TTL_MS = 6 * 60 * 60 * 1000;
