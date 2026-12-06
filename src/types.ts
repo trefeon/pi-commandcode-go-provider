@@ -110,6 +110,7 @@ export type ThinkingLevelMap = Partial<Record<ThinkingLevel, string | null>>;
 export interface CommandCodeGoModel {
   id: string;
   wireId?: string;
+  aliases?: readonly string[];
   name: string;
   contextWindow: number;
   maxTokens: number;
@@ -220,6 +221,11 @@ export interface ExtensionContext {
   ui?: { notify: (message: string, level?: "info" | "warning" | "error") => void };
   modelRegistry?: {
     find: (provider: string, id: string) => ProviderModelConfig | undefined;
+    getAll?: () => readonly { provider?: string; id: string }[];
+    refreshDiscoverableProviders?: (
+      providerIds: string[],
+      strategy?: "online" | "online-if-uncached" | "offline"
+    ) => Promise<void>;
   };
 }
 

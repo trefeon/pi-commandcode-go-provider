@@ -1,11 +1,11 @@
 import { isRecord, type ContextLike, type JsonObject, type MessageLike, type StreamOptions, type ToolLike } from "./types.js";
 import { toWireModelId } from "./catalog.js";
+import { MAX_OUTPUT_TOKENS } from "./upstream-catalog.js";
 
 export const DEFAULT_GATEWAY_URL = "https://api.commandcode.ai/alpha/generate";
 export { getCliVersion } from "./version.js";
 export const DEFAULT_MAX_TOKENS = 64_000;
-/** Hard upstream ceiling: `/alpha/generate` rejects params.max_tokens above this. */
-export const MAX_OUTPUT_TOKENS = 200_000;
+export { MAX_OUTPUT_TOKENS };
 
 /** Clamps a requested output budget into the gateway-accepted range. */
 export function clampMaxTokens(requested?: number): number {

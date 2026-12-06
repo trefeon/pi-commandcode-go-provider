@@ -13,9 +13,9 @@ Command Code accounts fall into two categories:
 Command Code Go instead communicates via Command Code's internal CLI gateway:
 - **Endpoint:** `POST https://api.commandcode.ai/alpha/generate`
 - **Protocol:** Line-delimited JSON (NDJSON) streaming
-- **Headers:** `x-command-code-version: 1.93.5 (auto-tracked from npm `command-code`)`, `x-cli-environment: production`, `user-agent: cli`
+- **Headers:** `x-command-code-version: <latest>` (auto-tracked from npm `command-code`, bundled fallback `1.95.0`), `x-cli-environment: production`, `user-agent: cli`
 
-This extension implements that wire protocol directly, allowing OMP and Pi to use the full Go-plan model catalog (60 models at the time of writing) with full tool calling, reasoning/thinking, and streaming support.
+This extension implements that wire protocol directly, allowing OMP and Pi to use the full Go-plan model catalog ([commandcode.ai/docs/plans/go](https://commandcode.ai/docs/plans/go), 67 models today) with full tool calling, reasoning/thinking, and streaming support.
 
 ---
 
@@ -46,12 +46,12 @@ export default extension;
 
 ## Model Catalog & Sync
 
-The provider ships `src/generated-catalog.ts`, generated from Command Code's public catalog with only Go-plan rows (`minimumPlan=individual-go`, hidden rows excluded, `max_tokens` clamped to the 200K gateway ceiling):
+The provider ships `src/generated-catalog.ts`, generated from Command Code's public catalog (`GET https://api.commandcode.ai/provider/v1/models?view=client`), which backs [commandcode.ai/docs/plans/go](https://commandcode.ai/docs/plans/go) 1:1 (visible `minimumPlan=individual-go` rows only, `max_tokens` clamped to the 200K gateway ceiling, including full `cacheWrite` and tiered pricing):
 
-1. **Runtime Refresh:** OMP queries `GET /provider/v1/models?view=client` on model refresh; Pi does the same via `refreshModels`. Newly published Go models are merged in and cached for 6 hours.
-2. **Instant In-Session Refresh:** Run `/commandcode-go-refresh` in OMP to force an immediate upstream catalog check.
-3. **Auto-Update:** On every session start the plugin refreshes the CLI version header (latest `command-code` on npm, 6h cache), the model catalog, and fast-forwards its own git checkout (skipped if dirty; set `COMMANDCODE_GO_AUTO_UPDATE=0` to disable the git pull). Run `/commandcode-go-update` to force all three now; `/reload` applies code updates.
-4. **GitHub Actions Daily Sync:** A scheduled workflow reruns `bun run scripts/generate-catalog.ts` and commits the regenerated catalog.
+1. **Live Auto-Update on Session Start:** On every session start the plugin refreshes the CLI version header (latest `command-code` on npm, 6h cache) and the Go-plan model catalog (6h cache) in the background, pushing added, updated, or pruned models straight into the host's live model registry (`registerProvider` + OMP's `refreshDiscoverableProviders`) without requiring a restart, and fast-forwards its own git checkout (skipped if dirty; set `COMMANDCODE_GO_AUTO_UPDATE=0` to disable the git pull).
+2. **Host-Driven Refresh:** OMP (`omp models refresh`, F5 in `/model`, or SQLite TTL expiry) invokes `fetchDynamicModels`, and Pi invokes `refreshModels`. Both force a live upstream fetch and update the local cache and in-memory resolver immediately.
+3. **Instant In-Session Commands:** Run `/commandcode-go-refresh` to fetch upstream and update `/model` live immediately, or `/commandcode-go-update` to force git pull + CLI version + live model catalog refresh together (`/reload` applies code updates).
+4. **GitHub Actions Daily Sync:** A scheduled workflow reruns `bun run scripts/generate-catalog.ts` and `bun run scripts/sync-cli-version.ts` daily and commits any catalog or CLI version updates.
 ---
 
 ## Coexistence with OMP's built-in `commandcode` provider
@@ -103,22 +103,26 @@ The extension overrides omp's built-in `commandcode` usage fetcher, so the nativ
 
 ## Supported Models
 
-The catalog is generated from upstream and contains every Go-plan model (60 rows today). Flagship entries:
+The catalog is generated from upstream and contains every Go-plan model listed on [commandcode.ai/docs/plans/go](https://commandcode.ai/docs/plans/go) (67 rows today). Flagship and newest entries:
 
 | ID | Name | Context | Max Output | Reasoning Efforts | Modalities |
 |---|---|---|---|---|---|
+| `tinsel-alpha-free` | Tinsel Alpha (Free) | 1M | 200K | auto | text, image |
+| `minimax-m4` | MiniMax M4 | 1M | 200K | low, medium, high, xhigh, max | text, image |
+| `subq-savant-1.4` | SubQ Savant 1.4 | 4.2M | 200K | low, high, max | text, image |
+| `qwen4-max` | Qwen 4 Max | 1M | 200K | off, low, high, xhigh | text, image |
+| `kimi-k3.1-pro` | Kimi K3.1 Pro | 1M | 200K | low, high, max | text, image |
 | `deepseek-v4.1-flash` | DeepSeek V4.1 Flash (latest) | 1M | 200K | off, low, high, max | text, image |
 | `deepseek-v4-pro` | DeepSeek V4 Pro (latest) | 1M | 200K | off, high, max | text |
 | `gpt-6-luna` | GPT-6 Luna | 1.05M | 200K | low, medium, high, xhigh, max | text, image |
 | `glm-5.3-flash` | GLM-5.3 Flash | 1.05M | 131K | low, high, max | text, image |
-| `kimi-k2.7-code` | Kimi K2.7 Code | 256K | 200K | auto | text, image |
-| `minimax-m3` | MiniMax M3 | 1M | 200K | low, medium, high | text, image |
-| `qwen3.7-plus` | Qwen 3.7 Plus | 1M | 200K | auto | text, image |
-| `step-3.7-flash` | Step 3.7 Flash | 256K | 200K | auto | text, image |
+| `hy4-flash` | Tencent Hy4 Flash | 1.02M | 200K | off, high | text, image |
+| `inkling-2-small` | Inkling 2 Small | 1M | 128K | low, medium, high, max | text, image |
+| `ergo-1.0` | Ergo 1.0 | 1.05M | 131K | low, medium, high, xhigh, max | text |
 | `muse-ember` | Muse Ember | 1.05M | 200K | low, medium, high, xhigh, max | text, image |
 | `grok-4.5` | Grok 4.5 | 500K | 200K | low, medium, high | text, image |
 | `mistral-large-4` | Mistral Large 4 | 524K | 200K | low, medium, high | text, image |
-| `glyph-cluster-free` | Glyph Cluster | 256K | 200K | low, medium, high, xhigh | text |
+| `glyph-cluster-free` | Glyph Cluster (Free) | 256K | 200K | low, medium, high, xhigh | text |
 
 *Full list: `/commandcode-go-models` or `omp models commandcode-go`. Vendor-prefixed aliases (e.g. `deepseek/deepseek-v4.1-flash`, `moonshotai/Kimi-K2.7-Code`) are accepted and normalized to the exact upstream id.*
 
@@ -130,7 +134,7 @@ Model rows declare their effort ladders but no default level: a new session's st
 
 ## Protocol Compatibility (OMP & Pi)
 
-- **Wire protocol:** `/alpha/generate` NDJSON stream with the official CLI headers (`x-command-code-version: 1.93.5 (auto-tracked from npm `command-code`)`, `x-cli-environment: production`, `user-agent: cli`).
+- **Wire protocol:** `/alpha/generate` NDJSON stream with the official CLI headers (`x-command-code-version` auto-tracked from npm `command-code`, `x-cli-environment: production`, `user-agent: cli`).
 - **Tool schemas:** sent verbatim as `input_schema`, matching `command-code@1.89.1`'s `toWireTools` â€” no injected nullability hints.
 - **Tool inputs:** official-CLI parity (`coerceToolInput`): single-element array unwrap, JSON-string parse, bare-string root wrapping, plus smashed-key repair for reasoning models.
 - **Tool results:** accepts OMP's `role: "toolResult"`, Pi's `role: "tool"`, and any message carrying a `toolCallId`, emitting one wire `tool` turn per result with the original call id and tool name.

@@ -1,5 +1,6 @@
 import { GENERATED_MODELS } from "./generated-catalog.js";
 import type { CommandCodeGoModel, ThinkingLevelMap } from "./types.js";
+import { cleanModelId, MAX_OUTPUT_TOKENS } from "./upstream-catalog.js";
 
 const DEFAULT_THINKING_LEVEL_MAP: ThinkingLevelMap = {
   off: "off",
@@ -20,81 +21,73 @@ const STANDARD_EFFORTS: readonly string[] = ["off", "low", "medium", "high", "xh
  */
 export const COMMAND_CODE_GO_MODELS: CommandCodeGoModel[] = GENERATED_MODELS;
 
-const ALIAS_PREFIXES = [
-  "amazon/",
-  "deepseek/",
-  "google/",
-  "zai-org/",
-  "z-ai/",
-  "moonshotai/",
-  "minimaxai/",
-  "minimax/",
-  "qwen/",
-  "stepfun/",
-  "xiaomi/",
-  "nvidia/",
-  "thinkingmachines/",
-  "stealth/",
-  "meta/",
-  "mistral/",
-  "inclusionai/",
-  "sakana/",
-  "meituan/",
-  "tencent/",
-  "ornith/",
-  "xai/",
-];
-
 function normalizeModelId(id: string): string {
-  const trimmed = id.trim().toLowerCase();
-  for (const prefix of ALIAS_PREFIXES) {
-    if (trimmed.startsWith(prefix)) {
-      return trimmed.slice(prefix.length);
-    }
-  }
-  return trimmed;
+  return cleanModelId(id);
 }
 
 const MODELS_BY_ID = new Map<string, CommandCodeGoModel>();
 const MODELS_BY_NORMALIZED = new Map<string, CommandCodeGoModel>();
 
-for (const model of COMMAND_CODE_GO_MODELS) {
-  MODELS_BY_ID.set(model.id, model);
-  MODELS_BY_NORMALIZED.set(normalizeModelId(model.id), model);
-
-  if (model.wireId) {
-    MODELS_BY_ID.set(model.wireId, model);
-    MODELS_BY_NORMALIZED.set(normalizeModelId(model.wireId), model);
-  }
-}
-
 /**
- * Registers lazily discovered models (cache or a live refresh) into the
- * resolution maps. Static entries always win on collision.
+ * Registers models (bundled, cached, or from a live upstream refresh) into the
+ * resolution maps. Newer entries refresh existing metadata (wireId, pricing,
+ * context window, efforts) so runtime auto-updates take effect immediately.
  */
 export function registerCatalogModels(models: readonly CommandCodeGoModel[]): void {
+  const primaryIds = new Set<string>();
+  const primaryNormalized = new Set<string>();
+
   for (const model of models) {
-    if (!MODELS_BY_ID.has(model.id)) {
-      MODELS_BY_ID.set(model.id, model);
-      MODELS_BY_NORMALIZED.set(normalizeModelId(model.id), model);
-    }
-    if (model.wireId && !MODELS_BY_ID.has(model.wireId)) {
+    MODELS_BY_ID.set(model.id, model);
+    primaryIds.add(model.id);
+
+    const normId = normalizeModelId(model.id);
+    MODELS_BY_NORMALIZED.set(normId, model);
+    primaryNormalized.add(normId);
+
+    if (model.wireId) {
       MODELS_BY_ID.set(model.wireId, model);
-      MODELS_BY_NORMALIZED.set(normalizeModelId(model.wireId), model);
+      primaryIds.add(model.wireId);
+
+      const normWire = normalizeModelId(model.wireId);
+      MODELS_BY_NORMALIZED.set(normWire, model);
+      primaryNormalized.add(normWire);
+    }
+  }
+
+  for (const model of models) {
+    if (!model.aliases) continue;
+    for (const alias of model.aliases) {
+      if (!primaryIds.has(alias)) {
+        MODELS_BY_ID.set(alias, model);
+      }
+      const normAlias = normalizeModelId(alias);
+      if (!primaryNormalized.has(normAlias)) {
+        MODELS_BY_NORMALIZED.set(normAlias, model);
+      }
     }
   }
 }
+
+/** Restores the in-memory lookup maps to the bundled static catalog (useful in tests). */
+export function resetCatalogRegistry(): void {
+  MODELS_BY_ID.clear();
+  MODELS_BY_NORMALIZED.clear();
+  registerCatalogModels(COMMAND_CODE_GO_MODELS);
+}
+
+registerCatalogModels(COMMAND_CODE_GO_MODELS);
 
 /**
  * Resolves a model ID to its CommandCodeGoModel configuration.
- * If the model is not found in the static catalog, creates a safe dynamic fallback.
+ * If the model is not found in the static or refreshed catalog, creates a safe dynamic fallback.
  */
 export function resolveModel(id: string): CommandCodeGoModel {
   // 1. Exact match
   const exact = MODELS_BY_ID.get(id);
   if (exact) return exact;
 
-  // 2. Normalized alias match
+  // 2. Normalized alias match (strips any vendor/ prefix and normalizes :free -> -free)
   const normalized = MODELS_BY_NORMALIZED.get(normalizeModelId(id));
   if (normalized) return normalized;
 
@@ -103,8 +96,7 @@ export function resolveModel(id: string): CommandCodeGoModel {
     id,
     name: `${id} (Go)`,
     contextWindow: 1_000_000,
-    // Gateway ceiling; see MAX_OUTPUT_TOKENS in protocol.ts.
-    maxTokens: 200_000,
+    maxTokens: MAX_OUTPUT_TOKENS,
     reasoning: true,
     efforts: STANDARD_EFFORTS,
     thinking: { mode: "effort", efforts: STANDARD_EFFORTS },
@@ -160,21 +152,22 @@ function compactionCost(model: CommandCodeGoModel): number {
  * 3. Cheapest tier-aware cost at the reference workload, then window, then
  *    id. Tiers matter: gpt-6-luna is 0.10/M base but 0.20/M above 272K
  *    (upstream `contextTiers`), and qwen3.7-flash's 0.03 flat rate is its
- *    <=32K tier — 0.20/M above 256K. Both lose to muse-spark-1.2-contributor
- *    (0.10/0.20 flat).
+ *    <=32K tier — 0.20/M above 256K.
  *
  * omp resolves this reference before the session model; a withdrawn upstream
  * id degrades gracefully back to the session model.
  */
-export function preferredCompactionModelId(): string {
-  const bigEnough = COMMAND_CODE_GO_MODELS.filter((m) => m.contextWindow >= 1_000_000);
+export function preferredCompactionModelId(
+  models: readonly CommandCodeGoModel[] = COMMAND_CODE_GO_MODELS
+): string {
+  const bigEnough = models.filter((m) => m.contextWindow >= 1_000_000);
   const paid = bigEnough.filter((m) => !m.id.endsWith("-free") && m.cost.input > 0);
   const pool = paid.length > 0 ? paid : [...bigEnough].sort((a, b) => b.contextWindow - a.contextWindow);
-  const sorted = pool.sort(
+  const sorted = [...pool].sort(
     (a, b) =>
       compactionCost(a) - compactionCost(b) ||
       b.contextWindow - a.contextWindow ||
-      a.id.localeCompare(b.id),
+      a.id.localeCompare(b.id)
   );
   return sorted[0]?.id ?? "deepseek-v4.1-flash";
 }

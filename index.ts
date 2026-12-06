@@ -2,18 +2,21 @@
  * Command Code Go ($1/mo plan) custom provider extension for Oh My Pi (OMP) and Pi.
  *
  * Implements the proprietary `/alpha/generate` protocol used by the official `cmd` CLI,
- * enabling full access to all 30 CommandCode Go models without requiring the $15/mo Provider API.
+ * enabling full access to the Go-plan model catalog (https://commandcode.ai/docs/plans/go)
+ * with live auto-updating and without requiring the $15/mo Provider API.
  */
 
 import { hasApiKey, resolveApiKey } from "./src/auth.js";
 import { preferredCompactionModelId, registerCatalogModels } from "./src/catalog.js";
-import { loadCachedCatalog, refreshCatalog } from "./src/dynamic-catalog.js";
+import {
+  loadCachedCatalog,
+  refreshCatalog,
+  type RefreshCatalogResult,
+} from "./src/dynamic-catalog.js";
 import { clampMaxTokens } from "./src/protocol.js";
 import { fetchUsageOverview } from "./src/quota.js";
-import { COMMANDCODE_BUILTIN_ID, commandCodeUsageProvider } from "./src/usage.js";
+import { autoUpdateEnabled, selfUpdate, type UpdateResult } from "./src/self-update.js";
 import { streamCommandCodeGo } from "./src/stream.js";
-import { autoUpdateEnabled, selfUpdate } from "./src/self-update.js";
-import { getCliVersion, refreshCliVersion } from "./src/version.js";
 import type {
   CommandCodeGoModel,
   ContextLike,
@@ -23,6 +26,8 @@ import type {
   ProviderModelConfig,
   StreamOptions,
 } from "./src/types.js";
+import { COMMANDCODE_BUILTIN_ID, commandCodeUsageProvider } from "./src/usage.js";
+import { getCliVersion, refreshCliVersion } from "./src/version.js";
 
 export const PROVIDER_ID = "commandcode-go";
 export const PROVIDER_NAME = "Command Code Go";
@@ -48,9 +53,10 @@ function formatCountdown(iso: string): string {
   return `${mins}m`;
 }
 
-const COMPACTION_MODEL_REF = `commandcode-go/${preferredCompactionModelId()}`;
-
-function toProviderModelConfig(model: CommandCodeGoModel): ProviderModelConfig {
+function toProviderModelConfig(
+  model: CommandCodeGoModel,
+  compactionModelRef: string
+): ProviderModelConfig {
   return {
     id: model.id,
     name: model.name,
@@ -62,15 +68,55 @@ function toProviderModelConfig(model: CommandCodeGoModel): ProviderModelConfig {
     contextWindow: model.contextWindow,
     maxTokens: clampMaxTokens(model.maxTokens),
     cost: model.cost,
-    compactionModel: COMPACTION_MODEL_REF,
+    compactionModel: compactionModelRef,
   };
 }
 
-export function createProviderConfig(): ProviderConfig {
-  const cached = loadCachedCatalog();
-  registerCatalogModels(cached);
-  const initialModels = cached.map(toProviderModelConfig);
+function toProviderModels(models: readonly CommandCodeGoModel[]): ProviderModelConfig[] {
+  const compactionModelRef = `${PROVIDER_ID}/${preferredCompactionModelId(models)}`;
+  return models.map((model) => toProviderModelConfig(model, compactionModelRef));
+}
+
+function formatCatalogChanges(result: Pick<RefreshCatalogResult, "newCount" | "removedCount" | "updatedCount">): string[] {
+  const changes: string[] = [];
+  if (result.newCount > 0) changes.push(`+${result.newCount} new`);
+  if (result.removedCount > 0) changes.push(`-${result.removedCount} removed`);
+  if (result.updatedCount > 0) changes.push(`~${result.updatedCount} updated`);
+  return changes;
+}
+
+function registryMatchesCatalog(ctx: ExtensionContext, models: readonly CommandCodeGoModel[]): boolean {
+  const registry = ctx.modelRegistry;
+  if (!registry) return true;
+  if (typeof registry.getAll === "function") {
+    const registeredIds = new Set(
+      registry
+        .getAll()
+        .filter((entry) => entry.provider === PROVIDER_ID)
+        .map((entry) => entry.id)
+    );
+    if (registeredIds.size !== models.length) return false;
+    return models.every((model) => registeredIds.has(model.id));
+  }
+  if (typeof registry.find === "function") {
+    return models.every((model) => registry.find(PROVIDER_ID, model.id) !== undefined);
+  }
+  return true;
+}
+
+export interface CreateProviderConfigOptions {
+  refreshCatalog?: (force?: boolean) => Promise<RefreshCatalogResult>;
+  consumePendingSyncModels?: () => readonly CommandCodeGoModel[] | undefined;
+}
+
+export function createProviderConfig(
+  initialCatalog: readonly CommandCodeGoModel[] = loadCachedCatalog(),
+  options: CreateProviderConfigOptions = {}
+): ProviderConfig {
+  registerCatalogModels(initialCatalog);
+  const initialModels = toProviderModels(initialCatalog);
   const apiKey = resolveApiKey();
+  const refresh = options.refreshCatalog ?? ((force?: boolean) => refreshCatalog(force));
 
   return {
     name: PROVIDER_NAME,
@@ -81,19 +127,25 @@ export function createProviderConfig(): ProviderConfig {
     // this config's apiKey and the dashboard renders the same data twice —
     // once as "Commandcode" (the overridden built-in id below) and once as
     // "Commandcode Go". The override on the built-in id is the single source.
-    streamSimple: (model: CommandCodeGoModel, context: ContextLike, options?: StreamOptions) => {
-      return streamCommandCodeGo(model, context, options);
+    streamSimple: (model: CommandCodeGoModel, context: ContextLike, streamOptions?: StreamOptions) => {
+      return streamCommandCodeGo(model, context, streamOptions);
     },
     models: initialModels,
-    // OMP uses fetchDynamicModels (merged with static fallback)
+    // OMP calls fetchDynamicModels on `omp models refresh`, F5, or SQLite TTL expiry;
+    // force a live fetch unless we are landing a catalog already fetched seconds ago.
     fetchDynamicModels: async () => {
-      const res = await refreshCatalog();
-      return res.models.map(toProviderModelConfig);
+      const handoff = options.consumePendingSyncModels?.();
+      if (handoff && handoff.length > 0) {
+        registerCatalogModels(handoff);
+        return toProviderModels(handoff);
+      }
+      const res = await refresh(true);
+      return toProviderModels(res.models);
     },
-    // Pi uses refreshModels (replaces catalog; must not return empty)
+    // Pi calls refreshModels explicitly for a live catalog refresh; must not return empty.
     refreshModels: async () => {
-      const res = await refreshCatalog();
-      return res.models.map(toProviderModelConfig);
+      const res = await refresh(true);
+      return toProviderModels(res.models);
     },
     oauth: {
       name: PROVIDER_NAME,
@@ -115,11 +167,58 @@ export function createProviderConfig(): ProviderConfig {
   };
 }
 
-export default async function (pi: ExtensionAPI): Promise<void> {
-  const config = createProviderConfig();
+export interface ExtensionDeps {
+  loadCachedCatalog?: () => CommandCodeGoModel[];
+  refreshCatalog?: (force?: boolean) => Promise<RefreshCatalogResult>;
+  refreshCliVersion?: (force?: boolean) => Promise<string>;
+  selfUpdate?: () => Promise<UpdateResult>;
+  autoUpdateEnabled?: () => boolean;
+  onBackgroundSyncComplete?: (task: Promise<void>) => void;
+}
+
+export function registerCommandCodeGoExtension(pi: ExtensionAPI, deps: ExtensionDeps = {}): void {
+  const doLoadCachedCatalog = deps.loadCachedCatalog ?? (() => loadCachedCatalog());
+  const doRefreshCatalog = deps.refreshCatalog ?? ((force?: boolean) => refreshCatalog(force));
+  const doRefreshCliVersion = deps.refreshCliVersion ?? ((force?: boolean) => refreshCliVersion(force));
+  const doSelfUpdate = deps.selfUpdate ?? (() => selfUpdate());
+  const doAutoUpdateEnabled = deps.autoUpdateEnabled ?? (() => autoUpdateEnabled());
+
+  let pendingSyncModels: readonly CommandCodeGoModel[] | undefined;
+  const consumePendingSyncModels = (): readonly CommandCodeGoModel[] | undefined => {
+    const models = pendingSyncModels;
+    pendingSyncModels = undefined;
+    return models;
+  };
+
+  const buildConfig = (models: readonly CommandCodeGoModel[]): ProviderConfig =>
+    createProviderConfig(models, {
+      refreshCatalog: doRefreshCatalog,
+      consumePendingSyncModels,
+    });
+
+  /**
+   * Pushes an updated catalog into both Pi (via `registerProvider`) and OMP
+   * (via `registerProvider` + `modelRegistry.refreshDiscoverableProviders`),
+   * handing off the already-fetched list so OMP updates its live `/model`
+   * registry and SQLite cache without issuing a duplicate HTTP request.
+   */
+  const syncHostCatalog = async (
+    ctx: ExtensionContext,
+    models: readonly CommandCodeGoModel[]
+  ): Promise<void> => {
+    pi.registerProvider(PROVIDER_ID, buildConfig(models));
+    if (typeof ctx.modelRegistry?.refreshDiscoverableProviders === "function") {
+      pendingSyncModels = models;
+      try {
+        await ctx.modelRegistry.refreshDiscoverableProviders([PROVIDER_ID], "online");
+      } finally {
+        pendingSyncModels = undefined;
+      }
+    }
+  };
 
   // Register custom provider for Command Code Go
-  pi.registerProvider(PROVIDER_ID, config);
+  pi.registerProvider(PROVIDER_ID, buildConfig(doLoadCachedCatalog()));
 
   // Override the built-in `commandcode` usage fetcher so omp's native `/usage`
   // dashboard renders the monthly limit (built-in only shows 5h/weekly/balance).
@@ -130,6 +229,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       usage: commandCodeUsageProvider(COMMANDCODE_BUILTIN_ID),
     });
   }
+
   // Status command: displays configuration and active key presence safely
   if (pi.registerCommand) {
     pi.registerCommand("commandcode-go-status", {
@@ -137,7 +237,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       handler: async (_args: string, ctx: ExtensionContext) => {
         const keyPresent = hasApiKey();
         const activeModel = ctx.model?.provider === PROVIDER_ID ? ctx.model.id : "none";
-        const models = loadCachedCatalog();
+        const models = doLoadCachedCatalog();
         const message = [
           `Provider: ${PROVIDER_NAME} (${PROVIDER_ID})`,
           `Gateway: ${GATEWAY_BASE_URL}`,
@@ -158,7 +258,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     pi.registerCommand("commandcode-go-models", {
       description: "List all models supported by Command Code Go plan",
       handler: async (_args: string, ctx: ExtensionContext) => {
-        const models = loadCachedCatalog();
+        const models = doLoadCachedCatalog();
         const lines = [
           `Command Code Go Models (${models.length} available):`,
           ...models.map(
@@ -244,17 +344,25 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         ctx.ui?.notify(lines.join("\n"), "info");
       },
     });
+
     pi.registerCommand("commandcode-go-refresh", {
       description: "Auto-refresh model catalog from Command Code upstream",
       handler: async (_args: string, ctx: ExtensionContext) => {
         ctx.ui?.notify("Checking for new Command Code models upstream...", "info");
-        const { models, newCount, removedCount } = await refreshCatalog(true);
-        const changes: string[] = [];
-        if (newCount > 0) changes.push(`+${newCount} new`);
-        if (removedCount > 0) changes.push(`-${removedCount} removed`);
-        const msg = changes.length > 0
-          ? `Catalog updated (${changes.join(", ")}). Total catalog: ${models.length} models.`
-          : `Catalog is up to date (${models.length} models available).`;
+        const result = await doRefreshCatalog(true);
+        if (result.source === "fallback") {
+          ctx.ui?.notify(
+            `Could not refresh Command Code Go catalog (${result.error ?? "upstream unavailable"}). Keeping cached catalog (${result.models.length} models).`,
+            "warning"
+          );
+          return;
+        }
+        await syncHostCatalog(ctx, result.models);
+        const changes = formatCatalogChanges(result);
+        const msg =
+          changes.length > 0
+            ? `Catalog updated (${changes.join(", ")}). Total catalog: ${result.models.length} models.`
+            : `Catalog is up to date (${result.models.length} models available).`;
         ctx.ui?.notify(msg, "info");
       },
     });
@@ -264,32 +372,64 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       handler: async (_args: string, ctx: ExtensionContext) => {
         ctx.ui?.notify("Updating plugin, CLI version, and model catalog...", "info");
         const [update, cliVersion, catalog] = await Promise.all([
-          selfUpdate(),
-          refreshCliVersion(true),
-          refreshCatalog(true),
+          doSelfUpdate(),
+          doRefreshCliVersion(true),
+          doRefreshCatalog(true),
         ]);
+        if (catalog.source === "live" || !registryMatchesCatalog(ctx, catalog.models)) {
+          await syncHostCatalog(ctx, catalog.models);
+        }
+        const catalogLine =
+          catalog.source === "fallback"
+            ? `Catalog: ${catalog.models.length} cached models (refresh failed: ${catalog.error ?? "upstream unavailable"})`
+            : `Catalog: ${catalog.models.length} models`;
         ctx.ui?.notify(
           `Plugin: ${update.detail}${update.status === "updated" ? " (run /reload to apply)" : ""}\n` +
-            `Command Code CLI version: ${cliVersion}\nCatalog: ${catalog.models.length} models`,
-          update.status === "skipped" ? "warning" : "info",
+            `Command Code CLI version: ${cliVersion}\n${catalogLine}`,
+          update.status === "skipped" || catalog.source === "fallback" ? "warning" : "info"
         );
       },
     });
   }
 
-  // Auto-bind model on session start if selected
+  // Auto-bind model on session start if selected, and sync live catalog in background
   if (pi.on) {
     pi.on("session_start", async (_event: unknown, ctx: ExtensionContext) => {
-      // Background auto-update: never blocks or fails session start.
-      void (async () => {
-        await refreshCliVersion();
-        await refreshCatalog();
-        if (!autoUpdateEnabled()) return;
-        const update = await selfUpdate();
+      // Background auto-update: never blocks session start, surfaces host-sync errors cleanly.
+      const backgroundTask = (async () => {
+        await doRefreshCliVersion();
+        const catalog = await doRefreshCatalog(false);
+        const catalogChanged =
+          catalog.newCount > 0 || catalog.removedCount > 0 || catalog.updatedCount > 0;
+        const hostOutOfSync = !registryMatchesCatalog(ctx, catalog.models);
+
+        if ((catalog.source === "live" && (catalogChanged || hostOutOfSync)) || (catalog.source === "cache" && hostOutOfSync)) {
+          try {
+            await syncHostCatalog(ctx, catalog.models);
+            if (catalog.source === "live" && (catalog.newCount > 0 || catalog.removedCount > 0)) {
+              const changes = formatCatalogChanges(catalog);
+              ctx.ui?.notify(
+                `Command Code Go catalog auto-updated (${changes.join(", ")}; ${catalog.models.length} models).`,
+                "info"
+              );
+            }
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            ctx.ui?.notify(`Command Code Go failed to sync updated catalog into host registry: ${detail}`, "warning");
+          }
+        }
+
+        if (!doAutoUpdateEnabled()) return;
+        const update = await doSelfUpdate();
         if (update.status === "updated") {
           ctx.ui?.notify(`Command Code Go plugin auto-updated (${update.detail}). Run /reload to apply.`, "info");
         }
-      })().catch(() => {});
+      })().catch((err) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        ctx.ui?.notify(`Command Code Go background auto-update failed: ${detail}`, "warning");
+      });
+      deps.onBackgroundSyncComplete?.(backgroundTask);
+
       const provider = ctx.model?.provider;
       if (provider === PROVIDER_ID && ctx.model && ctx.modelRegistry && pi.setModel) {
         const registered = ctx.modelRegistry.find(provider, ctx.model.id);
@@ -299,4 +439,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       }
     });
   }
+}
+
+export default async function (pi: ExtensionAPI): Promise<void> {
+  registerCommandCodeGoExtension(pi);
 }
