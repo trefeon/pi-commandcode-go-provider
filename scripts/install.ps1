@@ -32,6 +32,6 @@ Write-Host ""
 Write-Host "=== Installation Complete! ===" -ForegroundColor Green
 Write-Host "The provider is now automatically loaded by OMP."
 Write-Host "Use:"
-Write-Host "  omp --model commandcode-go/deepseek/deepseek-v4.1-flash"
-Write-Host "  or inside an interactive session: /model commandcode-go/deepseek/deepseek-v4.1-flash"
+Write-Host "  omp --model commandcode-go/deepseek-v4.1-flash"
+Write-Host "  or inside an interactive session: /model commandcode-go/deepseek-v4.1-flash"
 Write-Host "To update anytime, run /commandcode-go-update inside OMP or re-run this script." -ForegroundColor Cyan

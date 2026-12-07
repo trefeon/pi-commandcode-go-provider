@@ -2,7 +2,7 @@ import { resolveApiKey } from "../src/auth.js";
 import { resolveModel } from "../src/catalog.js";
 import { streamCommandCodeGo } from "../src/stream.js";
 
-const modelId = process.argv[2] ?? "thinkingmachines/inkling-2-small:free";
+const modelId = process.argv[2] ?? "tinsel-alpha-free";
 const prompt = process.argv[3] ?? "Say 1";
 
 console.log(`[test-model] Testing model: ${modelId}`);

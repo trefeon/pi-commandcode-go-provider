@@ -29,6 +29,11 @@ jobs:
       - name: Sync Command Code CLI version
         run: bun run scripts/sync-cli-version.ts
 
+      - name: Verify typecheck and tests
+        run: |
+          bun run typecheck
+          bun test
+
       - name: Commit and push changes if modified
         run: |
           git config --global user.name "github-actions[bot]"

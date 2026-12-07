@@ -1,6 +1,5 @@
-import { resolveModel } from "../src/catalog.js";
+import { COMMAND_CODE_GO_MODELS, resolveModel } from "../src/catalog.js";
 import { streamCommandCodeGo } from "../src/stream.js";
-import type { CommandCodeGoModel } from "../src/types.js";
 
 interface BenchmarkResult {
   modelId: string;
@@ -16,10 +15,9 @@ interface BenchmarkResult {
   notes: string;
 }
 
-const FREE_MODELS = [
-  "thinkingmachines/inkling-2-small:free",
-  "stealth/glyph-cluster:free",
-];
+const FREE_MODELS = COMMAND_CODE_GO_MODELS.filter(
+  (m) => m.cost.input === 0 && m.cost.output === 0
+).map((m) => m.wireId ?? m.id);
 
 const TESTS = [
   {
