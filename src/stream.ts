@@ -1,4 +1,5 @@
 import { resolveApiKey } from "./auth.js";
+import { normalizeTranscriptContext } from "./pi-transcript.js";
 import { resolveModel } from "./catalog.js";
 import { createAssistantMessageEventStream } from "./event-stream.js";
 import {
@@ -109,6 +110,9 @@ export function streamCommandCodeGo(
   const stream = createAssistantMessageEventStream();
   const model = resolveModel(modelLike.id);
   const apiKey = resolveApiKey(options?.apiKey);
+  // Pi 1.9.x delivers the prompt and the tool declarations inside the transcript;
+  // OMP and older Pi builds still pass them as context fields.
+  const effectiveContext = normalizeTranscriptContext(context);
 
   const message: AssistantMessageLike = {
     role: "assistant",
@@ -188,7 +192,7 @@ export function streamCommandCodeGo(
       let response: Response | undefined;
       let failureDetail = "";
       for (let attempt = 0; attempt < 2; attempt++) {
-        const requestBody = buildRequest(model.id, context, attemptOptions);
+        const requestBody = buildRequest(model.id, effectiveContext, attemptOptions);
         const requestedMax = (requestBody.params as { max_tokens?: number }).max_tokens;
 
         response = await fetchImpl(gatewayUrl, {
@@ -256,7 +260,7 @@ export function streamCommandCodeGo(
       // Tools schema lookup for argument filtering and name resolution
       const toolSchemas = new Map<string, unknown>();
       const declaredToolNames = new Set<string>();
-      for (const tool of context.tools ?? []) {
+      for (const tool of effectiveContext.tools ?? []) {
         toolSchemas.set(tool.name, tool.parameters);
         declaredToolNames.add(tool.name);
       }
