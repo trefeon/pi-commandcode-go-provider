@@ -1,8 +1,8 @@
 /**
- * Pi 1.9.x hands a provider's `streamSimple` a *transcript* context: the system
+ * Pi 1.9.x+ hands a provider's `streamSimple` a *transcript* context: the system
  * prompt and the tool declarations live in `role: "system"` messages
- * (`content` + `sections` for the prompt, `toolsAdded`/`toolsRemoved` deltas for
- * tools) instead of the legacy `context.systemPrompt` / `context.tools` fields.
+ * (`content` + keyed `sections` patches for the prompt, `toolsAdded`/`toolsRemoved`
+ * deltas for tools) instead of the legacy `context.systemPrompt` / `context.tools` fields.
  *
  * Reading only the legacy fields silently dropped both: the gateway received an
  * empty system prompt and `tools: []`, so models could not call any tool (and
@@ -11,12 +11,12 @@
  * This mirrors `getCurrentSystemPrompt` / `getCurrentTools` from
  * `@earendil-works/pi-ai` without adding a runtime dependency on it.
  */
+import { isRecord, type ToolLike } from "./types.js";
+
 type Recordish = Record<string, unknown>;
 
 function asRecord(value: unknown): Recordish | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Recordish)
-    : undefined;
+  return isRecord(value) ? value : undefined;
 }
 
 function contentText(content: unknown): string {
@@ -29,43 +29,67 @@ function contentText(content: unknown): string {
     .join("\n");
 }
 
-/** Replay every system message into one prompt: content first, then its sections. */
+function normalizeLegacyPrompt(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+      .join("\n\n");
+  }
+  return "";
+}
+
+/**
+ * Replay every system message into one prompt: all `content` parts in order,
+ * followed by active `sections` patched by name (`null` deletes a section).
+ */
 export function collectSystemPrompt(messages: readonly unknown[]): string {
-  const parts: string[] = [];
+  const contentParts: string[] = [];
+  const sections = new Map<string, string>();
   for (const message of messages) {
     const rec = asRecord(message);
     if (!rec || rec.role !== "system") continue;
     const text = contentText(rec.content);
-    if (text.length > 0) parts.push(text);
-    const sections = asRecord(rec.sections);
-    if (sections) {
-      for (const value of Object.values(sections)) {
-        if (typeof value === "string" && value.length > 0) parts.push(value);
+    if (text.length > 0) contentParts.push(text);
+    const rawSections = asRecord(rec.sections);
+    if (rawSections) {
+      for (const [name, value] of Object.entries(rawSections)) {
+        if (value === null) {
+          sections.delete(name);
+        } else if (typeof value === "string") {
+          sections.set(name, value);
+        }
       }
     }
+  }
+  const parts = [...contentParts];
+  for (const value of sections.values()) {
+    if (value.length > 0) parts.push(value);
   }
   return parts.join("\n\n");
 }
 
 /** A tool declaration as it appears in a Pi transcript system message. */
-export type TranscriptTool = Recordish;
+export type TranscriptTool = ToolLike & Recordish;
 
-/** Resolve the tools in force after every transcript delta: adds then removals. */
+/** Resolve the tools in force after every transcript delta: removals then additions. */
 export function collectTools(messages: readonly unknown[]): TranscriptTool[] {
-  const tools = new Map<string, Recordish>();
+  const tools = new Map<string, TranscriptTool>();
   for (const message of messages) {
     const rec = asRecord(message);
     if (!rec || rec.role !== "system") continue;
     if (Array.isArray(rec.toolsRemoved)) {
       for (const removed of rec.toolsRemoved) {
-        const name = asRecord(removed)?.name;
+        const name = typeof removed === "string" ? removed : asRecord(removed)?.name;
         if (typeof name === "string") tools.delete(name);
       }
     }
     if (Array.isArray(rec.toolsAdded)) {
       for (const added of rec.toolsAdded) {
         const tool = asRecord(added);
-        if (tool && typeof tool.name === "string") tools.set(tool.name, tool);
+        if (tool && typeof tool.name === "string") {
+          tools.set(tool.name, tool as TranscriptTool);
+        }
       }
     }
   }
@@ -78,8 +102,8 @@ export function collectTools(messages: readonly unknown[]): TranscriptTool[] {
  * System messages are stripped from `messages` because `buildRequest` folds the
  * prompt from `systemPrompt`; keeping them would duplicate the leading prompt.
  */
-export type NormalizedTranscriptContext<T> = T & {
-  systemPrompt?: string;
+export type NormalizedTranscriptContext<T> = Omit<T, "systemPrompt" | "tools"> & {
+  systemPrompt?: string | string[];
   tools?: readonly TranscriptTool[];
 };
 
@@ -88,26 +112,24 @@ export function normalizeTranscriptContext<T extends { messages?: readonly unkno
 ): NormalizedTranscriptContext<T> {
   const messages = Array.isArray(context?.messages) ? context.messages : [];
   const hasTranscriptSystem = messages.some((message) => asRecord(message)?.role === "system");
-  if (!hasTranscriptSystem) return context;
+  if (!hasTranscriptSystem) return context as unknown as NormalizedTranscriptContext<T>;
 
+  const hasToolDeltas = messages.some((message) => {
+    const rec = asRecord(message);
+    return rec?.role === "system" && (Array.isArray(rec.toolsAdded) || Array.isArray(rec.toolsRemoved));
+  });
   const tools = collectTools(messages);
   const transcriptPrompt = collectSystemPrompt(messages);
-  const legacyPrompt =
-    typeof (context as { systemPrompt?: unknown }).systemPrompt === "string"
-      ? ((context as { systemPrompt?: string }).systemPrompt as string)
-      : "";
+  const legacyPrompt = normalizeLegacyPrompt((context as { systemPrompt?: unknown }).systemPrompt);
   const systemPrompt = [legacyPrompt, transcriptPrompt].filter((part) => part.length > 0).join("\n\n");
   const legacyTools = Array.isArray((context as { tools?: unknown }).tools)
-    ? ((context as { tools?: readonly Recordish[] }).tools as readonly Recordish[])
+    ? ((context as { tools?: readonly TranscriptTool[] }).tools as readonly TranscriptTool[])
     : [];
 
   return {
     ...context,
     systemPrompt,
-    tools: tools.length > 0 ? tools : [...legacyTools],
-    messages: messages.filter((message) => {
-      const role = asRecord(message)?.role;
-      return role !== "system" && role !== "developer";
-    }),
+    tools: hasToolDeltas ? tools : [...legacyTools],
+    messages: messages.filter((message) => asRecord(message)?.role !== "system"),
   } as NormalizedTranscriptContext<T>;
 }

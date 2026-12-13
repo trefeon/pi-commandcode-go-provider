@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { resolveModel } from "../src/catalog.js";
 import {
   collectSystemPrompt,
   collectTools,
   normalizeTranscriptContext,
 } from "../src/pi-transcript.js";
-import { resolveModel } from "../src/catalog.js";
 import { streamCommandCodeGo } from "../src/stream.js";
 
 function tool(name: string) {
@@ -45,8 +45,25 @@ describe("normalizeTranscriptContext", () => {
       },
     ];
 
-    expect(collectSystemPrompt(messages)).toBe("Be terse.\n\nLater guidance.");
+    expect(collectSystemPrompt(messages)).toBe("Later guidance.\n\nBe terse.");
     expect(collectTools(messages).map((entry) => entry.name)).toEqual(["read", "grep"]);
+  });
+
+  test("patches sections by name and deletes null or emptied sections", () => {
+    const messages = [
+      {
+        role: "system",
+        content: "Base prompt.",
+        sections: { rules: "Old rules.", memory: "Old memory.", notes: "Keep me." },
+      },
+      {
+        role: "system",
+        content: "Extra base.",
+        sections: { rules: "New rules.", memory: null, notes: "" },
+      },
+    ];
+
+    expect(collectSystemPrompt(messages)).toBe("Base prompt.\n\nExtra base.\n\nNew rules.");
   });
 
   test("folds a transcript context into systemPrompt and tools, dropping system turns", () => {
@@ -61,6 +78,27 @@ describe("normalizeTranscriptContext", () => {
     expect(normalized.systemPrompt).toBe("You are Pi.");
     expect(normalized.tools?.map((entry) => String(entry.name))).toEqual(["read"]);
     expect(normalized.messages.map((message: { role: string }) => message.role)).toEqual(["user"]);
+  });
+
+  test("preserves developer messages, array legacy systemPrompt, and explicit tool clearing", () => {
+    const context = {
+      systemPrompt: ["Legacy A.", "Legacy B."],
+      tools: [tool("legacyTool")],
+      messages: [
+        { role: "system", content: "Transcript system.", toolsAdded: [tool("read")] },
+        { role: "developer", content: "Developer rule." },
+        { role: "system", content: "", toolsRemoved: ["read"] },
+        { role: "user", content: "hi" },
+      ],
+    };
+
+    const normalized = normalizeTranscriptContext(context);
+    expect(normalized.systemPrompt).toBe("Legacy A.\n\nLegacy B.\n\nTranscript system.");
+    expect(normalized.tools).toEqual([]);
+    expect(normalized.messages.map((message: { role: string }) => message.role)).toEqual([
+      "developer",
+      "user",
+    ]);
   });
 
   test("leaves a legacy context untouched", () => {
@@ -85,7 +123,7 @@ describe("normalizeTranscriptContext", () => {
     expect(normalized.tools).toEqual([tool("read")]);
   });
 
-  test("sends the transcript prompt and tools to the gateway", async () => {
+  test("sends the transcript prompt, developer prompt, and tools to the gateway", async () => {
     let requestBody: Record<string, any> | undefined;
     const mockFetch = async (_url: unknown, init?: { body?: unknown }) => {
       requestBody = JSON.parse(String(init?.body));
@@ -111,6 +149,7 @@ describe("normalizeTranscriptContext", () => {
             toolsAdded: [tool("read")],
             timestamp: 0,
           },
+          { role: "developer", content: "Stay concise." },
           { role: "user", content: "hi" },
         ],
       } as never,
@@ -125,8 +164,10 @@ describe("normalizeTranscriptContext", () => {
     const params = requestBody?.params;
     expect(params?.system).toContain("You are Pi.");
     expect(params?.system).toContain("Never guess.");
+    expect(params?.system).toContain("Stay concise.");
     expect(params?.tools?.map((entry: { name: string }) => entry.name)).toEqual(["read"]);
     expect(params?.messages?.some((message: { role: string }) => message.role === "system")).toBe(false);
+    expect(params?.messages?.some((message: { role: string }) => message.role === "developer")).toBe(false);
     expect(params?.messages?.at(-1)?.content).toBe("hi");
   });
 });
