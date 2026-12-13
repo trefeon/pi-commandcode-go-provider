@@ -15,9 +15,9 @@ const DEFAULT_THINKING_LEVEL_MAP: ThinkingLevelMap = {
 const STANDARD_EFFORTS: readonly string[] = ["off", "low", "medium", "high", "xhigh", "max"];
 
 /**
- * Go-plan catalog: `src/generated-catalog.ts` is generated from Command Code's
- * public model catalog by `scripts/generate-catalog.ts` (Go rows only, visible,
- * `max_tokens` clamped to the gateway ceiling).
+ * Bundled offline fallback catalog (`src/generated-catalog.ts`).
+ * At runtime, `src/dynamic-catalog.ts` auto-fetches the live Go-plan catalog
+ * directly from Command Code's public catalog endpoint.
  */
 export const COMMAND_CODE_GO_MODELS: CommandCodeGoModel[] = GENERATED_MODELS;
 
@@ -77,6 +77,11 @@ export function resetCatalogRegistry(): void {
 }
 
 registerCatalogModels(COMMAND_CODE_GO_MODELS);
+
+/** True when a model ID (or vendor-prefixed/alias variant) exists in the loaded catalog. */
+export function hasCatalogModel(id: string): boolean {
+  return MODELS_BY_ID.has(id) || MODELS_BY_NORMALIZED.has(normalizeModelId(id));
+}
 
 /**
  * Resolves a model ID to its CommandCodeGoModel configuration.

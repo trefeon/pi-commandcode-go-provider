@@ -29,6 +29,30 @@ export function parseMaxTokensCap(detail: string): number | undefined {
   return Number.isFinite(cap) && cap > 0 ? cap : undefined;
 }
 
+/** True when a gateway error specifically indicates an outdated/unsupported CLI version header. */
+export function isOutdatedCliVersionError(status: number, detail: string): boolean {
+  if (status === 426) return true;
+  if (status !== 400 && status !== 403) return false;
+  return (
+    /\b(?:upgrade|update|outdated|unsupported|minimum|older|deprecated)\b[^\n]{0,40}\b(?:cli|client|x-command-code-version|version)\b/i.test(
+      detail
+    ) ||
+    /\b(?:cli|client|x-command-code-version|version)\b[^\n]{0,40}\b(?:upgrade|update|outdated|unsupported|required|too old|deprecated)\b/i.test(
+      detail
+    )
+  );
+}
+
+/** True when a gateway error indicates an unknown or invalid model identifier. */
+export function isUnknownModelError(status: number, detail: string): boolean {
+  if (status !== 400 && status !== 404) return false;
+  return (
+    /\bmodel\b[^\n]{0,40}\b(?:not found|unknown|invalid|unavailable|unsupported|does not exist|unrecognized)\b/i.test(
+      detail
+    ) || /\b(?:unknown|invalid|unsupported|unavailable|unrecognized)\s+model\b/i.test(detail)
+  );
+}
+
 export const GATEWAY_EFFORTS: Record<string, string> = {
   off: "off",
   low: "low",

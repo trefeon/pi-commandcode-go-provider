@@ -1,19 +1,27 @@
 import { resolveApiKey } from "./auth.js";
-import { normalizeTranscriptContext } from "./pi-transcript.js";
-import { resolveModel } from "./catalog.js";
+import { hasCatalogModel, resolveModel, toWireModelId } from "./catalog.js";
+import { refreshCatalog } from "./dynamic-catalog.js";
 import { createAssistantMessageEventStream } from "./event-stream.js";
+import { normalizeTranscriptContext } from "./pi-transcript.js";
 import {
   buildRequest,
-  getCliVersion,
   coerceToolInput,
   DEFAULT_GATEWAY_URL,
   dropNullArguments,
   gatewayErrorDetail,
+  getCliVersion,
+  isOutdatedCliVersionError,
+  isUnknownModelError,
   parseEventStream,
   parseMaxTokensCap,
   resolveDeclaredToolName,
   sanitizeToolCallId,
 } from "./protocol.js";
+import {
+  hasCliVersionCache,
+  hasFreshCliVersionCache,
+  refreshCliVersion,
+} from "./version.js";
 import type {
   AssistantContent,
   AssistantMessageEventStreamLike,
@@ -31,6 +39,40 @@ import type {
 import { isRecord } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 300_000;
+const COLD_VERSION_TIMEOUT_MS = 2_500;
+const UNKNOWN_MODEL_REFRESH_TIMEOUT_MS = 5_000;
+
+export interface StreamRuntimeDeps {
+  autoRefresh?: boolean;
+  getCliVersion?: () => string;
+  hasCliVersionCache?: () => boolean;
+  hasFreshCliVersionCache?: () => boolean;
+  refreshCliVersion?: (force?: boolean) => Promise<string>;
+  hasCatalogModel?: (id: string) => boolean;
+  refreshCatalog?: (force?: boolean) => Promise<unknown>;
+}
+
+function abortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
 
 function finiteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -105,11 +147,25 @@ function mapFinishReason(rawReason: unknown, hasToolCalls: boolean): StopReason 
 export function streamCommandCodeGo(
   modelLike: CommandCodeGoModel | { id: string },
   context: ContextLike,
-  options?: StreamOptions
+  options?: StreamOptions,
+  deps?: StreamRuntimeDeps
 ): AssistantMessageEventStreamLike {
   const stream = createAssistantMessageEventStream();
-  const model = resolveModel(modelLike.id);
+  let model = resolveModel(modelLike.id);
   const apiKey = resolveApiKey(options?.apiKey);
+  // Skip live npm/catalog auto-refresh when callers pass a custom fetch mock unless explicitly opted in.
+  const autoRefresh = deps?.autoRefresh ?? options?.fetch === undefined;
+  const doGetCliVersion = deps?.getCliVersion ?? (() => getCliVersion());
+  const doHasCliVersionCache = deps?.hasCliVersionCache ?? (() => hasCliVersionCache());
+  const doHasFreshCliVersionCache = deps?.hasFreshCliVersionCache ?? (() => hasFreshCliVersionCache());
+  const doRefreshCliVersion =
+    deps?.refreshCliVersion ??
+    ((force?: boolean) =>
+      refreshCliVersion(force, { timeoutMs: force ? undefined : COLD_VERSION_TIMEOUT_MS }));
+  const doHasCatalogModel = deps?.hasCatalogModel ?? ((id: string) => hasCatalogModel(id));
+  const doRefreshCatalog =
+    deps?.refreshCatalog ??
+    ((force?: boolean) => refreshCatalog(force, { timeoutMs: UNKNOWN_MODEL_REFRESH_TIMEOUT_MS }));
   // Pi 1.9.x delivers the prompt and the tool declarations inside the transcript;
   // OMP and older Pi builds still pass them as context fields.
   const effectiveContext = normalizeTranscriptContext(context);
@@ -168,46 +224,110 @@ export function streamCommandCodeGo(
 
     try {
       const gatewayUrl = process.env.COMMANDCODE_GO_URL || DEFAULT_GATEWAY_URL;
+      const fetchImpl = options?.fetch ?? fetch;
 
-      const headers: Record<string, string> = {
-        authorization: `Bearer ${apiKey}`,
-        "content-type": "application/json",
-        accept: "text/event-stream, application/x-ndjson, text/plain",
-        "x-command-code-version": getCliVersion(),
-        "x-cli-environment": "production",
-        "user-agent": "cli",
-      };
+      let retriedModel = false;
+      if (signal.aborted) {
+        throw abortError(signal);
+      }
 
-      if (options?.headers) {
-        for (const [k, v] of Object.entries(options.headers)) {
-          if (v !== null && v !== undefined) headers[k] = v;
+      if (autoRefresh) {
+        const preflight: Promise<unknown>[] = [];
+        if (!doHasCliVersionCache()) {
+          preflight.push(doRefreshCliVersion(false).catch(() => {}));
+        } else if (!doHasFreshCliVersionCache()) {
+          void doRefreshCliVersion(false).catch(() => {});
+        }
+        if (!doHasCatalogModel(modelLike.id)) {
+          retriedModel = true;
+          preflight.push(
+            doRefreshCatalog(true)
+              .then(() => {
+                model = resolveModel(modelLike.id);
+                message.model = model.id;
+              })
+              .catch(() => {})
+          );
+        }
+        if (preflight.length > 0) {
+          await awaitWithSignal(Promise.all(preflight), signal);
+          armTimeout();
         }
       }
 
-      const fetchImpl = options?.fetch ?? fetch;
+      const buildHeaders = (cliVersion: string): Record<string, string> => {
+        const headers: Record<string, string> = {
+          authorization: `Bearer ${apiKey}`,
+          "content-type": "application/json",
+          accept: "text/event-stream, application/x-ndjson, text/plain",
+          "x-command-code-version": cliVersion,
+          "x-cli-environment": "production",
+          "user-agent": "cli",
+        };
+        if (options?.headers) {
+          for (const [k, v] of Object.entries(options.headers)) {
+            if (v !== null && v !== undefined) headers[k] = v;
+          }
+        }
+        return headers;
+      };
 
-      // A gateway validation error can still cap max_tokens below our ceiling
-      // (or below a stale model row). Retry once with the ceiling it reports.
+      // Self-heal once per distinct gateway rejection:
+      // 1) max_tokens ceiling reported in a 400 validation error
+      // 2) outdated CLI version header -> refresh latest npm version and retry
+      // 3) unknown model -> refresh live upstream catalog and retry if wireId changed
       let attemptOptions = options;
       let response: Response | undefined;
       let failureDetail = "";
-      for (let attempt = 0; attempt < 2; attempt++) {
+      let retriedMaxTokens = false;
+      let retriedCliVersion = false;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const cliVersion = doGetCliVersion();
         const requestBody = buildRequest(model.id, effectiveContext, attemptOptions);
         const requestedMax = (requestBody.params as { max_tokens?: number }).max_tokens;
 
         response = await fetchImpl(gatewayUrl, {
           method: "POST",
-          headers,
+          headers: buildHeaders(cliVersion),
           body: JSON.stringify(requestBody),
           signal,
         });
         if (response.ok) break;
 
         failureDetail = gatewayErrorDetail(await response.text().catch(() => ""));
-        const cap =
-          attempt === 0 && response.status === 400 ? parseMaxTokensCap(failureDetail) : undefined;
-        if (cap === undefined || (typeof requestedMax === "number" && requestedMax <= cap)) break;
-        attemptOptions = { ...options, maxTokens: cap };
+
+        if (!retriedMaxTokens && response.status === 400) {
+          const cap = parseMaxTokensCap(failureDetail);
+          if (cap !== undefined && !(typeof requestedMax === "number" && requestedMax <= cap)) {
+            retriedMaxTokens = true;
+            attemptOptions = { ...attemptOptions, maxTokens: cap };
+            continue;
+          }
+        }
+
+        if (autoRefresh && !retriedCliVersion && isOutdatedCliVersionError(response.status, failureDetail)) {
+          retriedCliVersion = true;
+          const nextVersion = await awaitWithSignal(
+            doRefreshCliVersion(true).catch(() => cliVersion),
+            signal
+          );
+          if (nextVersion && nextVersion !== cliVersion) {
+            continue;
+          }
+        }
+
+        if (autoRefresh && !retriedModel && isUnknownModelError(response.status, failureDetail)) {
+          retriedModel = true;
+          const prevWireId = toWireModelId(model.id);
+          await awaitWithSignal(doRefreshCatalog(true).catch(() => {}), signal);
+          model = resolveModel(modelLike.id);
+          message.model = model.id;
+          if (toWireModelId(model.id) !== prevWireId) {
+            continue;
+          }
+        }
+
+        break;
       }
 
       if (!response || !response.ok) {

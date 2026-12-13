@@ -1,5 +1,7 @@
-import { COMMAND_CODE_GO_MODELS, resolveModel } from "../src/catalog.js";
+import { resolveModel } from "../src/catalog.js";
+import { refreshCatalog } from "../src/dynamic-catalog.js";
 import { streamCommandCodeGo } from "../src/stream.js";
+import { refreshCliVersion } from "../src/version.js";
 
 interface BenchmarkResult {
   modelId: string;
@@ -15,9 +17,12 @@ interface BenchmarkResult {
   notes: string;
 }
 
-const FREE_MODELS = COMMAND_CODE_GO_MODELS.filter(
-  (m) => m.cost.input === 0 && m.cost.output === 0
-).map((m) => m.wireId ?? m.id);
+async function getFreeModels(): Promise<string[]> {
+  const [, catalog] = await Promise.all([refreshCliVersion(false), refreshCatalog(false)]);
+  return catalog.models
+    .filter((m) => m.cost.input === 0 && m.cost.output === 0)
+    .map((m) => m.wireId ?? m.id);
+}
 
 const TESTS = [
   {
@@ -116,17 +121,18 @@ async function runSingleTest(modelId: string, testDef: typeof TESTS[0]): Promise
 }
 
 async function main() {
+  const freeModels = await getFreeModels();
   console.log("================================================================================");
   console.log("       COMMAND CODE GO — FREE MODELS BENCHMARK SUITE");
   console.log("================================================================================");
-  console.log("Models: " + FREE_MODELS.join(", "));
+  console.log("Models: " + freeModels.join(", "));
   console.log("Battery: " + TESTS.length + " tests per model");
   console.log("Cost: $0.00 (100% Free models)");
   console.log("--------------------------------------------------------------------------------\n");
 
   const results: BenchmarkResult[] = [];
 
-  for (const modelId of FREE_MODELS) {
+  for (const modelId of freeModels) {
     console.log(`\n>>> Running Benchmark on: ${modelId} ...`);
     for (const testDef of TESTS) {
       process.stdout.write(`  - Running [${testDef.name}] ... `);

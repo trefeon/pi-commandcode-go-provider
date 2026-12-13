@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  bootstrapExtension,
   createProviderConfig,
   PROVIDER_ID,
   registerCommandCodeGoExtension,
@@ -260,5 +261,113 @@ describe("extension live catalog auto-update", () => {
     expect(h.registerCalls.length).toBe(1);
     expect(h.discoverRefreshCalls.length).toBe(0);
     expect(h.notifications.length).toBe(0);
+  });
+
+  test("bootstrapExtension fetches live catalog and CLI version on cold start before registering", async () => {
+    let currentCatalog = [makeModel("offline-seed")];
+    const liveCatalog = [makeModel("live-model-1"), makeModel("live-model-2")];
+    let cliRefreshes = 0;
+    let catalogRefreshes = 0;
+    const registered: string[][] = [];
+
+    const pi: ExtensionAPI = {
+      registerProvider(name, config) {
+        if (name === PROVIDER_ID) {
+          registered.push((config.models ?? []).map((m) => m.id));
+        }
+      },
+    };
+
+    const prevBuiltinUsage = process.env.COMMANDCODE_GO_BUILTIN_USAGE;
+    process.env.COMMANDCODE_GO_BUILTIN_USAGE = "0";
+    try {
+      await bootstrapExtension(pi, {
+        hasCachedCatalog: () => false,
+        hasCliVersionCache: () => false,
+        loadCachedCatalog: () => currentCatalog,
+        refreshCliVersion: async () => {
+          cliRefreshes++;
+          return "2.0.0";
+        },
+        refreshCatalog: async () => {
+          catalogRefreshes++;
+          currentCatalog = liveCatalog;
+          return { models: liveCatalog, newCount: 2, removedCount: 1, updatedCount: 0, source: "live" };
+        },
+      });
+    } finally {
+      if (prevBuiltinUsage === undefined) delete process.env.COMMANDCODE_GO_BUILTIN_USAGE;
+      else process.env.COMMANDCODE_GO_BUILTIN_USAGE = prevBuiltinUsage;
+    }
+
+    expect(cliRefreshes).toBe(1);
+    expect(catalogRefreshes).toBe(1);
+    expect(registered).toEqual([["live-model-1", "live-model-2"]]);
+  });
+
+  test("bootstrapExtension respects startup timeout budget and skips waiting on warm cache", async () => {
+    const warmCatalog = [makeModel("cached-model")];
+    let warmRefreshCalls = 0;
+    const warmRegistered: string[][] = [];
+    const warmPi: ExtensionAPI = {
+      registerProvider(name, config) {
+        if (name === PROVIDER_ID) warmRegistered.push((config.models ?? []).map((m) => m.id));
+      },
+    };
+
+    const prevBuiltinUsage = process.env.COMMANDCODE_GO_BUILTIN_USAGE;
+    process.env.COMMANDCODE_GO_BUILTIN_USAGE = "0";
+    try {
+      await bootstrapExtension(warmPi, {
+        hasCachedCatalog: () => true,
+        hasCliVersionCache: () => true,
+        loadCachedCatalog: () => warmCatalog,
+        refreshCatalog: async () => {
+          warmRefreshCalls++;
+          return { models: warmCatalog, newCount: 0, removedCount: 0, updatedCount: 0, source: "cache" };
+        },
+        refreshCliVersion: async () => {
+          warmRefreshCalls++;
+          return "2.0.0";
+        },
+      });
+
+      expect(warmRefreshCalls).toBe(0);
+      expect(warmRegistered).toEqual([["cached-model"]]);
+
+      // Slow cold start falls back cleanly once budget elapses without hanging startup.
+      const coldRegistered: string[][] = [];
+      const coldPi: ExtensionAPI = {
+        registerProvider(name, config) {
+          if (name === PROVIDER_ID) coldRegistered.push((config.models ?? []).map((m) => m.id));
+        },
+      };
+      const start = Date.now();
+      await bootstrapExtension(coldPi, {
+        hasCachedCatalog: () => false,
+        hasCliVersionCache: () => true,
+        loadCachedCatalog: () => [makeModel("seed-fallback")],
+        startupTimeoutMs: 40,
+        refreshCatalog: () =>
+          new Promise<RefreshCatalogResult>((resolve) => {
+            setTimeout(
+              () =>
+                resolve({
+                  models: [makeModel("late-live")],
+                  newCount: 1,
+                  removedCount: 0,
+                  updatedCount: 0,
+                  source: "live",
+                }),
+              500
+            ).unref?.();
+          }),
+      });
+      expect(Date.now() - start).toBeLessThan(300);
+      expect(coldRegistered).toEqual([["seed-fallback"]]);
+    } finally {
+      if (prevBuiltinUsage === undefined) delete process.env.COMMANDCODE_GO_BUILTIN_USAGE;
+      else process.env.COMMANDCODE_GO_BUILTIN_USAGE = prevBuiltinUsage;
+    }
   });
 });

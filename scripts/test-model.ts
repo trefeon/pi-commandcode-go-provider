@@ -1,8 +1,12 @@
 import { resolveApiKey } from "../src/auth.js";
 import { resolveModel } from "../src/catalog.js";
+import { refreshCatalog } from "../src/dynamic-catalog.js";
 import { streamCommandCodeGo } from "../src/stream.js";
+import { refreshCliVersion } from "../src/version.js";
 
-const modelId = process.argv[2] ?? "tinsel-alpha-free";
+const [, live] = await Promise.all([refreshCliVersion(false), refreshCatalog(false)]);
+const defaultFree = live.models.find((m) => m.cost.input === 0 && m.cost.output === 0)?.id;
+const modelId = process.argv[2] ?? defaultFree ?? "deepseek-v4.1-flash";
 const prompt = process.argv[3] ?? "Say 1";
 
 console.log(`[test-model] Testing model: ${modelId}`);

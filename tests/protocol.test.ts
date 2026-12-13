@@ -5,6 +5,8 @@ import {
   coerceToolInput,
   dropNullArguments,
   gatewayErrorDetail,
+  isOutdatedCliVersionError,
+  isUnknownModelError,
   MAX_OUTPUT_TOKENS,
   parseEventLine,
   parseEventStream,
@@ -456,6 +458,25 @@ describe("protocol", () => {
 
     test("handles plain text error fallback", () => {
       expect(gatewayErrorDetail("Internal Server Error")).toBe("Internal Server Error");
+    });
+  });
+
+  describe("self-healing error classifiers", () => {
+    test("isOutdatedCliVersionError matches CLI version rejections without matching plan upgrades", () => {
+      expect(isOutdatedCliVersionError(426, "Upgrade Required")).toBe(true);
+      expect(isOutdatedCliVersionError(400, "CLI version 1.90.0 is outdated; please upgrade")).toBe(true);
+      expect(isOutdatedCliVersionError(403, "Unsupported x-command-code-version header")).toBe(true);
+      expect(isOutdatedCliVersionError(403, "upgrade_required")).toBe(false);
+      expect(isOutdatedCliVersionError(403, "Plan upgrade required for Claude models")).toBe(false);
+      expect(isOutdatedCliVersionError(400, 'Too big: expected number to be <=200000 at "params.max_tokens"')).toBe(false);
+    });
+
+    test("isUnknownModelError matches unknown/invalid model errors only", () => {
+      expect(isUnknownModelError(400, "Unknown model: brand-new-model")).toBe(true);
+      expect(isUnknownModelError(404, "Model deepseek/foo not found")).toBe(true);
+      expect(isUnknownModelError(400, "Invalid model identifier")).toBe(true);
+      expect(isUnknownModelError(400, 'Too big: expected number to be <=200000 at "params.max_tokens"')).toBe(false);
+      expect(isUnknownModelError(500, "Model unavailable")).toBe(false);
     });
   });
 });

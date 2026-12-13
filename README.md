@@ -13,9 +13,9 @@ Command Code accounts fall into two categories:
 Command Code Go instead communicates via Command Code's internal CLI gateway:
 - **Endpoint:** `POST https://api.commandcode.ai/alpha/generate`
 - **Protocol:** Line-delimited JSON (NDJSON) streaming
-- **Headers:** `x-command-code-version: <latest>` (auto-tracked from npm `command-code`, bundled fallback `1.95.0`), `x-cli-environment: production`, `user-agent: cli`
+- **Headers:** `x-command-code-version: <latest>` (auto-tracked at runtime from npm `command-code`), `x-cli-environment: production`, `user-agent: cli`
 
-This extension implements that wire protocol directly, allowing OMP and Pi to use the full Go-plan model catalog ([commandcode.ai/docs/plans/go](https://commandcode.ai/docs/plans/go), 67 models today) with full tool calling, reasoning/thinking, and streaming support.
+This extension implements that wire protocol directly, allowing OMP and Pi to use the live Go-plan model catalog ([commandcode.ai/docs/plans/go](https://commandcode.ai/docs/plans/go)) with full tool calling, reasoning/thinking, and streaming support.
 
 ---
 
@@ -44,14 +44,14 @@ export default extension;
 
 ---
 
-## Model Catalog & Sync
+## Fully Automatic Model Catalog & CLI Version Tracking
 
-The provider ships `src/generated-catalog.ts`, generated from Command Code's public catalog (`GET https://api.commandcode.ai/provider/v1/models?view=client`), which backs [commandcode.ai/docs/plans/go](https://commandcode.ai/docs/plans/go) 1:1 (visible `minimumPlan=individual-go` rows only, `max_tokens` clamped to the 200K gateway ceiling, including full `cacheWrite`, upstream `aliases`, and tiered pricing):
+Both the Go-plan model catalog (`GET https://api.commandcode.ai/provider/v1/models?view=client`, matching [commandcode.ai/docs/plans/go](https://commandcode.ai/docs/plans/go) 1:1 with visible `minimumPlan=individual-go` rows only) and the `x-command-code-version` header (latest `command-code` on npm) stay up to date **automatically at runtime** with no scheduled repo bot required:
 
-1. **Live Auto-Update on Session Start:** On every session start the plugin refreshes the CLI version header (latest `command-code` on npm, 6h cache) and the Go-plan model catalog (6h cache) in the background, pushing added, updated, or pruned models straight into the host's live model registry (`registerProvider` + OMP's `refreshDiscoverableProviders`) without requiring a restart, and fast-forwards its own git checkout (skipped if dirty; set `COMMANDCODE_GO_AUTO_UPDATE=0` to disable the git pull).
-2. **Host-Driven Refresh:** OMP (`omp models refresh`, F5 in `/model`, or SQLite TTL expiry) invokes `fetchDynamicModels`, and Pi invokes `refreshModels`. Both force a live upstream fetch and update the local cache and in-memory resolver immediately.
-3. **Instant In-Session Commands:** Run `/commandcode-go-refresh` to fetch upstream and update `/model` live immediately, or `/commandcode-go-update` to force git pull + CLI version + live model catalog refresh together (`/reload` applies code updates).
-4. **GitHub Actions Daily Sync:** A scheduled workflow reruns `bun run scripts/generate-catalog.ts` and `bun run scripts/sync-cli-version.ts` daily, verifies `typecheck` and `bun test`, and commits any catalog or CLI version updates.
+1. **Cold-Start Live Bootstrap:** On a fresh install (no local cache yet), extension startup fetches the live Go-plan catalog and latest npm CLI version within a bounded 2.5s budget before registering the provider, falling back smoothly to the bundled offline seed (`src/generated-catalog.ts`) if offline.
+2. **Background Sync on Session Start:** Every session start refreshes the CLI version header (6h cache) and Go-plan catalog (6h cache) in the background, pushing added, updated, or pruned models straight into the host's live model registry (`registerProvider` + OMP's `refreshDiscoverableProviders`) without requiring a restart, and fast-forwards git checkouts (skipped if dirty; set `COMMANDCODE_GO_AUTO_UPDATE=0` to disable git pull).
+3. **Request-Time Self-Healing:** If a request targets a newly launched model not yet in cache, the provider automatically refreshes the live catalog before sending. If the gateway ever rejects a stale CLI version header or renamed wire model ID, the provider refreshes from npm / upstream and retries once automatically.
+4. **Host-Driven & Manual Refresh:** OMP (`omp models refresh`, F5 in `/model`, or SQLite TTL expiry) invokes `fetchDynamicModels`, and Pi invokes `refreshModels`. Inside a session, run `/commandcode-go-refresh` or `/commandcode-go-update` to force an immediate live sync.
 
 ---
 
@@ -106,46 +106,27 @@ The extension overrides omp's built-in `commandcode` usage fetcher, so the nativ
 
 ## Supported Models
 
-The catalog is generated from upstream and contains every Go-plan model listed on [commandcode.ai/docs/plans/go](https://commandcode.ai/docs/plans/go) (67 rows today). Flagship and newest entries:
+Every visible Go-plan model listed on [commandcode.ai/docs/plans/go](https://commandcode.ai/docs/plans/go) is discovered automatically at runtime and cached in your agent config directory (`~/.omp/agent/commandcode-go-catalog.json` or `~/.pi/agent/commandcode-go-catalog.json`).
 
-| ID | Name | Context | Max Output | Reasoning Efforts | Modalities |
-|---|---|---|---|---|---|
-| `tinsel-alpha-free` | Tinsel Alpha (Free) | 1M | 200K | auto | text, image |
-| `minimax-m4` | MiniMax M4 | 1M | 200K | low, medium, high, xhigh, max | text, image |
-| `subq-savant-1.4` | SubQ Savant 1.4 | 4.2M | 200K | low, high, max | text, image |
-| `qwen4-max` | Qwen 4 Max | 1M | 200K | off, low, high, xhigh | text, image |
-| `kimi-k3.1-pro` | Kimi K3.1 Pro | 1M | 200K | low, high, max | text, image |
-| `deepseek-v4.1-flash` | DeepSeek V4.1 Flash (latest) | 1M | 200K | off, low, high, max | text, image |
-| `deepseek-v4-pro` | DeepSeek V4 Pro (latest) | 1M | 200K | off, high, max | text |
-| `gpt-6-luna` | GPT-6 Luna | 1.05M | 200K | low, medium, high, xhigh, max | text, image |
-| `glm-5.3-flash` | GLM-5.3 Flash | 1.05M | 131K | low, high, max | text, image |
-| `hy4-flash` | Tencent Hy4 Flash | 1.02M | 200K | off, high | text, image |
-| `inkling-2-small` | Inkling 2 Small | 1M | 128K | low, medium, high, max | text, image |
-| `ergo-1.0` | Ergo 1.0 | 1.05M | 131K | low, medium, high, xhigh, max | text |
-| `muse-ember` | Muse Ember | 1.05M | 200K | low, medium, high, xhigh, max | text, image |
-| `grok-4.5` | Grok 4.5 | 500K | 200K | low, medium, high | text, image |
-| `mistral-large-4` | Mistral Large 4 | 524K | 200K | low, medium, high | text, image |
-| `glyph-cluster-free` | Glyph Cluster (Free) | 256K | 200K | low, medium, high, xhigh | text |
-
-*Full list: `/commandcode-go-models` or `omp models commandcode-go`. Vendor-prefixed aliases (e.g. `deepseek/deepseek-v4.1-flash`, `moonshotai/Kimi-K2.7-Code`) and upstream aliases (e.g. `minimax/minimax-m3.1-flash-preview`) are accepted and normalized to the exact upstream id.*
-
-Models above the Go plan (Claude, GPT-5.x Pro/Max, Gemini, etc.) are filtered out of the catalog, so the picker only shows runnable models.
-
-Model rows declare their effort ladders but no default level: a new session's starting effort comes from your selector suffix (e.g. `commandcode-go/deepseek-v4.1-flash:max` in `modelRoles`) or the host `defaultThinkingLevel`, not from a level baked into the plugin.
+- Run `/commandcode-go-models` or `omp models commandcode-go` to inspect the live catalog.
+- Vendor-prefixed aliases (e.g. `deepseek/deepseek-v4.1-flash`, `moonshotai/Kimi-K2.7-Code`) and upstream aliases (e.g. `minimax/minimax-m3.1-flash-preview`) are accepted and normalized to the exact upstream wire ID.
+- Models above the Go plan (Claude, GPT-5.x Pro/Max, Gemini, etc.) are filtered out, so the picker only shows runnable models.
+- Model rows declare their effort ladders without baking a default level: a new session's starting effort comes from your selector suffix (e.g. `commandcode-go/deepseek-v4.1-flash:max` in `modelRoles`) or the host `defaultThinkingLevel`.
 
 ---
 
 ## Protocol Compatibility (OMP & Pi)
 
 - **Wire protocol:** `/alpha/generate` NDJSON stream with the official CLI headers (`x-command-code-version` auto-tracked from npm `command-code`, `x-cli-environment: production`, `user-agent: cli`).
-- **Tool schemas:** sent verbatim as `input_schema`, matching `command-code@1.89.1`'s `toWireTools` - no injected nullability hints.
-- **Tool inputs:** official-CLI parity (`coerceToolInput`): single-element array unwrap, JSON-string parse, bare-string root wrapping, plus smashed-key repair for reasoning models.
-- **Tool results:** accepts OMP's `role: "toolResult"`, Pi's `role: "tool"`, and any message carrying a `toolCallId`, emitting one wire `tool` turn per result with the original call id and tool name.
-- **Stream parsing:** text and reasoning deltas, `tool-call` frames, usage totals, finish reasons, and mid-stream error events.
-- **Usage accounting:** upstream `inputTokens` is the whole prompt, cache hits included (`noCacheTokens + cacheReadTokens + cacheWriteTokens`). `usage.input` carries only the uncached remainder and `usage.contextTokens` the full prompt, matching the host convention (`input + cacheRead + cacheWrite`). Without this split every cache hit is counted twice and the context gauge doubles - a 570K-token prompt renders at ~105% of a 1M window.
-- **Idle timeout:** `timeoutMs` (Pi's `httpIdleTimeoutMs`, default 300s) bounds the gap between stream chunks, not total generation time. The timer re-arms on every raw chunk, so long reasoning turns that stream steadily are not cut off at exactly `timeoutMs`; a genuinely stalled stream still aborts. Ported from patlux/pi-commandcode-provider#87 -> PR #88.
-- **Output budget:** `max_tokens` uses each model's upstream declared cap, or the full gateway ceiling (200,000) when upstream declares none. The gateway hard-rejects anything above 200,000 - verified against models that declare 256K/262K - so 200K is the highest the endpoint accepts. If upstream ever reports a lower cap in a 400, the request retries once with that value.
-- **Compaction:** every registered model carries a `compactionModel` reference resolved dynamically from the active catalog by `preferredCompactionModelId(models)` at the compaction workload (500K in / 8K out): 1M+ window required (the target must read the oversized context), free/stealth-preview rows excluded (capacity-gated, refuse under load - the failure that motivated this), then cheapest tier-aware cost using the upstream `contextTiers` the catalog carries. Flat base rates mislead: `gpt-6-luna` is 0.10/M base but 0.20/M above 272K, and `qwen3.7-flash`'s 0.03 is its <=32K tier (0.20/M above 256K) - both lose to flat-rate 1M models such as `hy4-flash` (0.07/0.281 flat). The compaction reference resolves before the session model; a withdrawn upstream id degrades gracefully back to it.
+- **Pi 1.9+ transcript context:** Reads system prompts (`role: "system"` content and keyed `sections` patches) and tool declarations (`toolsAdded` / `toolsRemoved` deltas) from Pi 1.9+ transcripts while keeping OMP and legacy Pi `systemPrompt` / `tools` contexts untouched.
+- **Tool schemas:** Sent verbatim as `input_schema`, matching official CLI `toWireTools` with no injected nullability hints.
+- **Tool inputs:** Official-CLI parity (`coerceToolInput`): single-element array unwrap, JSON-string parse, bare-string root wrapping, plus smashed-key repair for reasoning models.
+- **Tool results:** Accepts OMP's `role: "toolResult"`, Pi's `role: "tool"`, and any message carrying a `toolCallId`, emitting one wire `tool` turn per result with the original call id and tool name.
+- **Stream parsing:** Text and reasoning deltas, `tool-call` frames, usage totals, finish reasons, and mid-stream error events.
+- **Usage accounting:** Upstream `inputTokens` is the whole prompt, cache hits included (`noCacheTokens + cacheReadTokens + cacheWriteTokens`). `usage.input` carries only the uncached remainder and `usage.contextTokens` the full prompt, matching the host convention (`input + cacheRead + cacheWrite`).
+- **Idle timeout:** `timeoutMs` (Pi's `httpIdleTimeoutMs`, default 300s) bounds the gap between stream chunks, not total generation time. The timer re-arms on every raw chunk so long reasoning turns are not cut off while genuinely stalled streams still abort.
+- **Output budget:** `max_tokens` uses each model's upstream declared cap, clamped to the gateway ceiling (200,000). If upstream ever reports a lower cap in a 400, the request retries once with that value.
+- **Compaction:** Every registered model carries a `compactionModel` reference resolved dynamically from the active catalog by `preferredCompactionModelId(models)` at the compaction workload (500K in / 8K out): 1M+ window required, free/stealth-preview rows excluded, then cheapest tier-aware cost using upstream `contextTiers`.
 
 ---
 
@@ -154,6 +135,6 @@ Model rows declare their effort ladders but no default level: a new session's st
 ```bash
 bun test
 bun run typecheck
-bun run catalog:check
 ```
-Unit tests use mock stream/catalog responders and do not make live network calls; `catalog:check` verifies `src/generated-catalog.ts` against live upstream.
+
+Unit tests use mock stream, catalog, and registry responders and do not make live network calls. To optionally refresh the bundled offline fallback seed (`src/generated-catalog.ts`) against live upstream, run `bun run catalog:generate`.

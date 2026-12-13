@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveApiKey } from "./auth.js";
+import { resolveAgentCacheDir } from "./cache-dir.js";
 import { COMMAND_CODE_GO_MODELS, registerCatalogModels } from "./catalog.js";
 import { getCliVersion } from "./protocol.js";
 import type { CommandCodeGoModel } from "./types.js";
@@ -24,6 +24,7 @@ interface CachedCatalogFile {
 export interface RefreshCatalogOptions {
   cachePath?: string;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
 }
 
 export interface RefreshCatalogResult {
@@ -36,18 +37,11 @@ export interface RefreshCatalogResult {
 }
 
 const inFlightByCachePath = new Map<string, Promise<RefreshCatalogResult>>();
+const memoryFallbackByCachePath = new Map<string, { models: CommandCodeGoModel[]; savedAt: number }>();
 
 function getCachePath(override?: string): string {
   if (override) return override;
-  const agentDir = join(homedir(), ".omp", "agent");
-  if (!existsSync(agentDir)) {
-    try {
-      mkdirSync(agentDir, { recursive: true });
-    } catch {
-      // Ignore directory creation errors (e.g. read-only home)
-    }
-  }
-  return join(agentDir, "commandcode-go-catalog.json");
+  return join(resolveAgentCacheDir(), "commandcode-go-catalog.json");
 }
 
 function isModel(value: unknown): value is CommandCodeGoModel {
@@ -77,7 +71,8 @@ function readValidCache(cachePath: string): CommandCodeGoModel[] | undefined {
 }
 
 export function loadCachedCatalog(cachePath?: string): CommandCodeGoModel[] {
-  return readValidCache(getCachePath(cachePath)) ?? COMMAND_CODE_GO_MODELS;
+  const target = getCachePath(cachePath);
+  return memoryFallbackByCachePath.get(target)?.models ?? readValidCache(target) ?? COMMAND_CODE_GO_MODELS;
 }
 
 export function saveCachedCatalog(models: CommandCodeGoModel[], cachePath?: string): void {
@@ -85,17 +80,28 @@ export function saveCachedCatalog(models: CommandCodeGoModel[], cachePath?: stri
   try {
     const payload: CachedCatalogFile = { version: CATALOG_CACHE_VERSION, models };
     writeFileSync(target, JSON.stringify(payload, null, 2), "utf-8");
+    memoryFallbackByCachePath.delete(target);
   } catch {
-    // Read-only install/home dir: keep in-memory catalog only
+    // Read-only install/home dir: retain in-memory catalog for this process
+    memoryFallbackByCachePath.set(target, { models: [...models], savedAt: Date.now() });
   }
 }
 
-/** True when a current-version cache file exists and is within the TTL window. */
-function cacheIsFresh(cachePath: string): boolean {
+/** True when a current-version disk (or read-only memory fallback) cache exists. */
+export function hasCachedCatalog(cachePath?: string): boolean {
+  const target = getCachePath(cachePath);
+  return readValidCache(target) !== undefined || memoryFallbackByCachePath.has(target);
+}
+
+/** True when a current-version cache exists and is within the TTL window. */
+export function isCatalogCacheFresh(cachePath?: string): boolean {
+  const target = getCachePath(cachePath);
+  const mem = memoryFallbackByCachePath.get(target);
+  if (mem !== undefined) return Date.now() - mem.savedAt < CACHE_TTL_MS;
   try {
-    const stats = statSync(cachePath);
+    const stats = statSync(target);
     if (Date.now() - stats.mtimeMs >= CACHE_TTL_MS) return false;
-    return readValidCache(cachePath) !== undefined;
+    return readValidCache(target) !== undefined;
   } catch {
     return false;
   }
@@ -135,7 +141,8 @@ function diffCatalogs(
 
 async function fetchAndStoreCatalog(
   cachePath: string,
-  fetchImpl: typeof fetch
+  fetchImpl: typeof fetch,
+  timeoutMs: number
 ): Promise<RefreshCatalogResult> {
   const previous = loadCachedCatalog(cachePath);
   const apiKey = resolveApiKey();
@@ -148,7 +155,7 @@ async function fetchAndStoreCatalog(
         "user-agent": "cli",
         ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
       },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     if (!res.ok) {
@@ -223,8 +230,9 @@ export async function refreshCatalog(
 ): Promise<RefreshCatalogResult> {
   const cachePath = getCachePath(options.cachePath);
   const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
 
-  if (!force && cacheIsFresh(cachePath)) {
+  if (!force && isCatalogCacheFresh(cachePath)) {
     const cached = loadCachedCatalog(cachePath);
     registerCatalogModels(cached);
     return {
@@ -239,7 +247,7 @@ export async function refreshCatalog(
   const existing = inFlightByCachePath.get(cachePath);
   if (existing) return existing;
 
-  const task = fetchAndStoreCatalog(cachePath, fetchImpl).finally(() => {
+  const task = fetchAndStoreCatalog(cachePath, fetchImpl, timeoutMs).finally(() => {
     if (inFlightByCachePath.get(cachePath) === task) {
       inFlightByCachePath.delete(cachePath);
     }

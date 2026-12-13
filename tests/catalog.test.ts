@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   COMMAND_CODE_GO_MODELS,
+  hasCatalogModel,
   preferredCompactionModelId,
   registerCatalogModels,
   resetCatalogRegistry,
   resolveModel,
   toWireModelId,
 } from "../src/catalog.js";
+import type { CommandCodeGoModel } from "../src/types.js";
 
 afterEach(() => {
   resetCatalogRegistry();
@@ -29,53 +31,61 @@ describe("catalog", () => {
     }
   });
 
-  test("contains key flagship Go models without duplicate prefixes", () => {
-    const ids = COMMAND_CODE_GO_MODELS.map((m) => m.id);
-    expect(ids).toContain("tinsel-alpha-free");
-    expect(ids).toContain("minimax-m4");
-    expect(ids).toContain("subq-savant-1.4");
-    expect(ids).toContain("qwen4-max");
-    expect(ids).toContain("kimi-k3.1-pro");
-    expect(ids).toContain("inkling-2-mini");
-    expect(ids).toContain("glyph-cluster-free");
-    expect(ids).toContain("deepseek-v4.1-flash");
-    expect(ids).toContain("deepseek-v4-pro");
-    expect(ids).toContain("kimi-k2.7-code");
-    expect(ids).toContain("minimax-m3");
-    expect(ids).toContain("qwen3.7-plus");
-    expect(ids).toContain("gpt-6-luna");
-    expect(ids).toContain("muse-ember");
-  });
-
-  test("preserves upstream cacheWrite pricing on models that declare it", () => {
-    const gpt6 = COMMAND_CODE_GO_MODELS.find((m) => m.id === "gpt-6-luna")!;
-    const qwen4 = COMMAND_CODE_GO_MODELS.find((m) => m.id === "qwen4-max")!;
-    expect(gpt6.cost.cacheWrite).toBe(0.125);
-    expect(qwen4.cost.cacheWrite).toBe(1.875);
+  test("round-trips every bundled model id, wireId casing, and alias", () => {
+    for (const model of COMMAND_CODE_GO_MODELS) {
+      expect(hasCatalogModel(model.id)).toBe(true);
+      const expectedWire = model.wireId ?? model.id;
+      expect(toWireModelId(model.id)).toBe(expectedWire);
+      expect(toWireModelId(expectedWire.toUpperCase())).toBe(expectedWire);
+      for (const alias of model.aliases ?? []) {
+        expect(hasCatalogModel(alias)).toBe(true);
+        expect(toWireModelId(alias)).toBe(expectedWire);
+      }
+    }
   });
 
   test("normalizes any vendor prefix, :free casing, and upstream aliases to wire model IDs", () => {
-    expect(toWireModelId("deepseek-v4.1-flash")).toBe("deepseek/deepseek-v4.1-flash");
-    expect(toWireModelId("deepseek-v4-flash")).toBe("deepseek/deepseek-v4-flash");
-    expect(toWireModelId("kimi-k2.7-code")).toBe("moonshotai/Kimi-K2.7-Code");
-    expect(toWireModelId("minimax-m3")).toBe("MiniMaxAI/MiniMax-M3");
-    expect(toWireModelId("qwen3.7-plus")).toBe("Qwen/Qwen3.7-Plus");
-    expect(toWireModelId("inkling-2-mini")).toBe("thinkingmachines/inkling-2-mini");
-    expect(toWireModelId("glyph-cluster-free")).toBe("stealth/glyph-cluster:free");
-    expect(toWireModelId("Stealth/Tinsel-Alpha:Free")).toBe("stealth/tinsel-alpha:free");
-    expect(toWireModelId("SUBQUADRATIC/SubQ-Savant-1.4")).toBe("subquadratic/subq-savant-1.4");
-    expect(toWireModelId("recursive/Flint-V1.1:Free")).toBe("recursive/flint-v1.1:free");
-    expect(toWireModelId("reflection/Beam-Contributor:Free")).toBe("reflection/beam-contributor:free");
-    expect(toWireModelId("minimax/minimax-m3.1-flash-preview")).toBe("minimax/minimax-m3.1-flash");
-    expect(toWireModelId("minimax-m3.1-flash-preview")).toBe("minimax/minimax-m3.1-flash");
+    registerCatalogModels([
+      {
+        id: "alpha-preview-free",
+        wireId: "stealth/alpha-preview:free",
+        name: "Alpha Preview",
+        contextWindow: 1_000_000,
+        maxTokens: 200_000,
+        reasoning: true,
+        input: ["text", "image"],
+        toolCall: true,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
+      {
+        id: "savant-1.4",
+        wireId: "subquadratic/savant-1.4",
+        aliases: ["subquadratic/savant-1.4-preview"],
+        name: "Savant 1.4",
+        contextWindow: 4_000_000,
+        maxTokens: 200_000,
+        reasoning: true,
+        input: ["text", "image"],
+        toolCall: true,
+        cost: { input: 0.2, output: 0.8, cacheRead: 0.02, cacheWrite: 0.25 },
+      },
+    ]);
+
+    expect(toWireModelId("alpha-preview-free")).toBe("stealth/alpha-preview:free");
+    expect(toWireModelId("Stealth/Alpha-Preview:Free")).toBe("stealth/alpha-preview:free");
+    expect(toWireModelId("SUBQUADRATIC/Savant-1.4")).toBe("subquadratic/savant-1.4");
+    expect(toWireModelId("subquadratic/savant-1.4-preview")).toBe("subquadratic/savant-1.4");
+    expect(toWireModelId("savant-1.4-preview")).toBe("subquadratic/savant-1.4");
+    expect(resolveModel("savant-1.4").cost.cacheWrite).toBe(0.25);
   });
 
   test("registerCatalogModels refreshes metadata for existing static entries and new vendors", () => {
+    const first = COMMAND_CODE_GO_MODELS[0]!;
     registerCatalogModels([
       {
-        id: "gpt-6-luna",
-        wireId: "gpt-6-luna",
-        name: "GPT-6 Luna Updated",
+        id: first.id,
+        wireId: first.wireId ?? first.id,
+        name: `${first.name} Updated`,
         contextWindow: 2_000_000,
         maxTokens: 200_000,
         reasoning: true,
@@ -97,65 +107,100 @@ describe("catalog", () => {
       },
     ]);
 
-    const updated = resolveModel("gpt-6-luna");
+    const updated = resolveModel(first.id);
     expect(updated.contextWindow).toBe(2_000_000);
     expect(updated.cost.input).toBe(0.05);
+    expect(updated.cost.cacheWrite).toBe(0.06);
+    expect(hasCatalogModel("nova-9-free")).toBe(true);
     expect(toWireModelId("newvendor/nova-9:free")).toBe("newvendor/Nova-9:free");
     expect(toWireModelId("nova-9-preview")).toBe("newvendor/Nova-9:free");
   });
 
   test("provides dynamic fallback for uncatalogued models", () => {
+    expect(hasCatalogModel("future-model-99")).toBe(false);
     const fallback = resolveModel("future-model-99");
     expect(fallback.id).toBe("future-model-99");
     expect(fallback.contextWindow).toBe(1_000_000);
     expect(fallback.maxTokens).toBe(200_000);
   });
 
-  test("all models have valid context window and maxTokens", () => {
+  test("all bundled models have valid context window, output cap, pricing, and modalities", () => {
     for (const model of COMMAND_CODE_GO_MODELS) {
       expect(model.contextWindow).toBeGreaterThan(0);
       expect(model.maxTokens).toBeGreaterThan(0);
+      expect(model.maxTokens).toBeLessThanOrEqual(200_000);
       expect(model.name).toBeTruthy();
+      expect(model.cost.input).toBeGreaterThanOrEqual(0);
+      expect(model.cost.output).toBeGreaterThanOrEqual(0);
+      expect(model.cost.cacheRead).toBeGreaterThanOrEqual(0);
+      expect(model.cost.cacheWrite).toBeGreaterThanOrEqual(0);
+      expect(model.input?.length).toBeGreaterThan(0);
     }
   });
 
   test("preferredCompactionModelId picks cheapest tier-aware paid 1M+ model", () => {
-    expect(preferredCompactionModelId()).toBe("hy4-flash");
-    const picked = COMMAND_CODE_GO_MODELS.find((m) => m.id === preferredCompactionModelId())!;
+    const pickedId = preferredCompactionModelId();
+    const picked = COMMAND_CODE_GO_MODELS.find((m) => m.id === pickedId)!;
+    expect(picked).toBeDefined();
     expect(picked.contextWindow).toBeGreaterThanOrEqual(1_000_000);
     expect(picked.id.endsWith("-free")).toBe(false);
     expect(picked.cost.input).toBeGreaterThan(0);
-    // Tiered rows price out worse at compaction sizes than their flat base rates suggest.
-    const qwen = COMMAND_CODE_GO_MODELS.find((m) => m.id === "qwen3.7-flash")!;
-    expect(qwen.cost.input).toBeLessThan(picked.cost.input);
-    expect(qwen.cost.tiers?.some((t) => t.input > picked.cost.input)).toBe(true);
 
-    // Works against a dynamically refreshed catalog slice too.
-    expect(
-      preferredCompactionModelId([
-        {
-          id: "cheap-live-1m",
-          wireId: "vendor/cheap-live-1m",
-          name: "Cheap Live",
-          contextWindow: 1_000_000,
-          maxTokens: 200_000,
-          reasoning: true,
-          input: ["text"],
-          toolCall: true,
-          cost: { input: 0.02, output: 0.08, cacheRead: 0.001, cacheWrite: 0 },
+    // Tiered rows price out worse at 500K compaction context than flat base rates suggest,
+    // and free/small-window models are excluded.
+    const fixture: CommandCodeGoModel[] = [
+      {
+        id: "free-1m-free",
+        wireId: "vendor/free-1m:free",
+        name: "Free 1M",
+        contextWindow: 1_000_000,
+        maxTokens: 200_000,
+        reasoning: true,
+        input: ["text"],
+        toolCall: true,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
+      {
+        id: "small-cheap",
+        wireId: "vendor/small-cheap",
+        name: "Small Cheap",
+        contextWindow: 256_000,
+        maxTokens: 200_000,
+        reasoning: true,
+        input: ["text"],
+        toolCall: true,
+        cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0 },
+      },
+      {
+        id: "tiered-trap",
+        wireId: "vendor/tiered-trap",
+        name: "Tiered Trap",
+        contextWindow: 1_000_000,
+        maxTokens: 200_000,
+        reasoning: true,
+        input: ["text"],
+        toolCall: true,
+        cost: {
+          input: 0.03,
+          output: 0.1,
+          cacheRead: 0.005,
+          cacheWrite: 0,
+          tiers: [{ inputTokensAbove: 256_000, input: 0.2, output: 0.8, cacheRead: 0.02, cacheWrite: 0 }],
         },
-        {
-          id: "pricey-live-1m",
-          wireId: "vendor/pricey-live-1m",
-          name: "Pricey Live",
-          contextWindow: 1_000_000,
-          maxTokens: 200_000,
-          reasoning: true,
-          input: ["text"],
-          toolCall: true,
-          cost: { input: 1, output: 3, cacheRead: 0.1, cacheWrite: 0 },
-        },
-      ])
-    ).toBe("cheap-live-1m");
+      },
+      {
+        id: "flat-winner",
+        wireId: "vendor/flat-winner",
+        name: "Flat Winner",
+        contextWindow: 1_000_000,
+        maxTokens: 200_000,
+        reasoning: true,
+        input: ["text"],
+        toolCall: true,
+        cost: { input: 0.07, output: 0.28, cacheRead: 0.01, cacheWrite: 0 },
+      },
+    ];
+
+    expect(preferredCompactionModelId(fixture)).toBe("flat-winner");
   });
 });

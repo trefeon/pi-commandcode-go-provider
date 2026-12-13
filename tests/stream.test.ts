@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { resolveModel } from "../src/catalog.js";
+import { afterEach, describe, expect, test } from "bun:test";
+import { registerCatalogModels, resetCatalogRegistry, resolveModel } from "../src/catalog.js";
 import { streamCommandCodeGo } from "../src/stream.js";
 import type { AssistantMessageEvent, AssistantMessageLike } from "../src/types.js";
 
@@ -14,6 +14,10 @@ function createMockStream(chunks: string[]): ReadableStream<Uint8Array> {
     },
   });
 }
+
+afterEach(() => {
+  resetCatalogRegistry();
+});
 
 describe("streamCommandCodeGo", () => {
   test("streams text and finish successfully with mock fetch", async () => {
@@ -597,5 +601,234 @@ describe("streamCommandCodeGo", () => {
       expect(errorEvent.error.errorMessage).toContain("timeout");
     }
     expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  test("auto-refreshes catalog and cold CLI version before sending an uncatalogued model", async () => {
+    let activeVersion = "1.96.1";
+    let versionRefreshes = 0;
+    let catalogRefreshes = 0;
+    let capturedHeaders: Record<string, string> | undefined;
+    let capturedModel: string | undefined;
+
+    const mockFetch = async (_input: string | URL | Request, init?: RequestInit) => {
+      capturedHeaders = init?.headers as Record<string, string>;
+      capturedModel = JSON.parse(String(init?.body)).params.model;
+      return new Response(
+        createMockStream([
+          '{"type":"text-start"}\n',
+          '{"type":"text-delta","text":"auto-resolved"}\n',
+          '{"type":"text-end"}\n',
+          '{"type":"finish","finishReason":"stop"}\n',
+        ]),
+        { status: 200, headers: { "content-type": "application/x-ndjson" } }
+      );
+    };
+
+    const stream = streamCommandCodeGo(
+      { id: "future-live-model" },
+      { messages: [{ role: "user", content: "hi" }] },
+      { apiKey: "mock_key", fetch: mockFetch },
+      {
+        autoRefresh: true,
+        getCliVersion: () => activeVersion,
+        hasCliVersionCache: () => false,
+        hasFreshCliVersionCache: () => false,
+        refreshCliVersion: async () => {
+          versionRefreshes++;
+          activeVersion = "2.3.0";
+          return activeVersion;
+        },
+        refreshCatalog: async () => {
+          catalogRefreshes++;
+          registerCatalogModels([
+            {
+              id: "future-live-model",
+              wireId: "newvendor/future-live-model",
+              name: "Future Live Model",
+              contextWindow: 1_000_000,
+              maxTokens: 200_000,
+              reasoning: true,
+              input: ["text"],
+              toolCall: true,
+              cost: { input: 0.1, output: 0.3, cacheRead: 0.01, cacheWrite: 0 },
+            },
+          ]);
+        },
+      }
+    );
+
+    const final = await stream.result();
+    expect(final.stopReason).toBe("stop");
+    expect(versionRefreshes).toBe(1);
+    expect(catalogRefreshes).toBe(1);
+    expect(capturedHeaders?.["x-command-code-version"]).toBe("2.3.0");
+    expect(capturedModel).toBe("newvendor/future-live-model");
+  });
+
+  test("retries once with refreshed CLI version header on 426 outdated CLI rejection", async () => {
+    let activeVersion = "1.90.0";
+    const seenVersions: string[] = [];
+
+    const mockFetch = async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string>;
+      seenVersions.push(headers["x-command-code-version"]);
+      if (seenVersions.length === 1) {
+        return new Response(JSON.stringify({ error: { message: "CLI version outdated; please upgrade" } }), {
+          status: 426,
+        });
+      }
+      return new Response(
+        createMockStream([
+          '{"type":"text-start"}\n',
+          '{"type":"text-delta","text":"recovered"}\n',
+          '{"type":"text-end"}\n',
+          '{"type":"finish","finishReason":"stop"}\n',
+        ]),
+        { status: 200, headers: { "content-type": "application/x-ndjson" } }
+      );
+    };
+
+    const stream = streamCommandCodeGo(
+      resolveModel("deepseek-v4-flash"),
+      { messages: [{ role: "user", content: "hi" }] },
+      { apiKey: "mock_key", fetch: mockFetch },
+      {
+        autoRefresh: true,
+        getCliVersion: () => activeVersion,
+        hasCliVersionCache: () => true,
+        hasFreshCliVersionCache: () => true,
+        refreshCliVersion: async (force) => {
+          expect(force).toBe(true);
+          activeVersion = "2.1.0";
+          return activeVersion;
+        },
+      }
+    );
+
+    const final = await stream.result();
+    expect(final.stopReason).toBe("stop");
+    expect(seenVersions).toEqual(["1.90.0", "2.1.0"]);
+  });
+
+  test("retries once with refreshed catalog wireId on 404 unknown model error", async () => {
+    registerCatalogModels([
+      {
+        id: "renamed-model",
+        wireId: "oldvendor/renamed-model",
+        name: "Renamed Model",
+        contextWindow: 1_000_000,
+        maxTokens: 200_000,
+        reasoning: true,
+        input: ["text"],
+        toolCall: true,
+        cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 },
+      },
+    ]);
+
+    const seenModels: string[] = [];
+    const mockFetch = async (_input: string | URL | Request, init?: RequestInit) => {
+      const modelId = JSON.parse(String(init?.body)).params.model as string;
+      seenModels.push(modelId);
+      if (seenModels.length === 1) {
+        return new Response(JSON.stringify({ error: { message: "Model oldvendor/renamed-model not found" } }), {
+          status: 404,
+        });
+      }
+      return new Response(
+        createMockStream([
+          '{"type":"text-start"}\n',
+          '{"type":"text-delta","text":"fixed"}\n',
+          '{"type":"text-end"}\n',
+          '{"type":"finish","finishReason":"stop"}\n',
+        ]),
+        { status: 200, headers: { "content-type": "application/x-ndjson" } }
+      );
+    };
+
+    const stream = streamCommandCodeGo(
+      { id: "renamed-model" },
+      { messages: [{ role: "user", content: "hi" }] },
+      { apiKey: "mock_key", fetch: mockFetch },
+      {
+        autoRefresh: true,
+        getCliVersion: () => "1.96.1",
+        hasCliVersionCache: () => true,
+        hasFreshCliVersionCache: () => true,
+        refreshCatalog: async (force) => {
+          expect(force).toBe(true);
+          registerCatalogModels([
+            {
+              id: "renamed-model",
+              wireId: "newvendor/renamed-model",
+              name: "Renamed Model",
+              contextWindow: 1_000_000,
+              maxTokens: 200_000,
+              reasoning: true,
+              input: ["text"],
+              toolCall: true,
+              cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 },
+            },
+          ]);
+        },
+      }
+    );
+
+    const final = await stream.result();
+    expect(final.stopReason).toBe("stop");
+    expect(seenModels).toEqual(["oldvendor/renamed-model", "newvendor/renamed-model"]);
+  });
+
+  test("honors AbortSignal during pre-flight refresh and does not double-refresh on 404 after pre-flight", async () => {
+    // 1) Abort during stalled pre-flight refresh resolves immediately with error
+    const ac = new AbortController();
+    let fetchCalled = false;
+    const abortStream = streamCommandCodeGo(
+      { id: "never-resolves-model" },
+      { messages: [{ role: "user", content: "hi" }] },
+      {
+        apiKey: "mock_key",
+        signal: ac.signal,
+        fetch: async () => {
+          fetchCalled = true;
+          return new Response("", { status: 200 });
+        },
+      },
+      {
+        autoRefresh: true,
+        hasCliVersionCache: () => true,
+        hasFreshCliVersionCache: () => true,
+        refreshCatalog: () => new Promise(() => {}),
+      }
+    );
+    queueMicrotask(() => ac.abort(new Error("caller cancelled")));
+    const aborted = await abortStream.result();
+    expect(aborted.stopReason).toBe("error");
+    expect(aborted.errorMessage).toContain("caller cancelled");
+    expect(fetchCalled).toBe(false);
+
+    // 2) Unknown model pre-flight already forced a catalog refresh -> 404 does not refresh a second time
+    let catalogRefreshes = 0;
+    const notFoundStream = streamCommandCodeGo(
+      { id: "nonexistent-typo-model" },
+      { messages: [{ role: "user", content: "hi" }] },
+      {
+        apiKey: "mock_key",
+        fetch: async () =>
+          new Response(JSON.stringify({ error: { message: "Model nonexistent-typo-model not found" } }), {
+            status: 404,
+          }),
+      },
+      {
+        autoRefresh: true,
+        hasCliVersionCache: () => true,
+        hasFreshCliVersionCache: () => true,
+        refreshCatalog: async () => {
+          catalogRefreshes++;
+        },
+      }
+    );
+    const failed = await notFoundStream.result();
+    expect(failed.stopReason).toBe("error");
+    expect(catalogRefreshes).toBe(1);
   });
 });

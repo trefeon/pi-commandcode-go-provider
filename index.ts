@@ -9,6 +9,7 @@
 import { hasApiKey, resolveApiKey } from "./src/auth.js";
 import { preferredCompactionModelId, registerCatalogModels } from "./src/catalog.js";
 import {
+  hasCachedCatalog,
   loadCachedCatalog,
   refreshCatalog,
   type RefreshCatalogResult,
@@ -27,7 +28,7 @@ import type {
   StreamOptions,
 } from "./src/types.js";
 import { COMMANDCODE_BUILTIN_ID, commandCodeUsageProvider } from "./src/usage.js";
-import { getCliVersion, refreshCliVersion } from "./src/version.js";
+import { getCliVersion, hasCliVersionCache, refreshCliVersion } from "./src/version.js";
 
 export const PROVIDER_ID = "commandcode-go";
 export const PROVIDER_NAME = "Command Code Go";
@@ -441,6 +442,56 @@ export function registerCommandCodeGoExtension(pi: ExtensionAPI, deps: Extension
   }
 }
 
+const COLD_START_SYNC_BUDGET_MS = 2_500;
+
+export interface BootstrapExtensionDeps extends ExtensionDeps {
+  hasCachedCatalog?: () => boolean;
+  hasCliVersionCache?: () => boolean;
+  startupTimeoutMs?: number;
+}
+
+/**
+ * Cold-start bootstrap: when no local cache exists yet (fresh install or cache
+ * schema upgrade), fetches the live upstream Go-plan catalog and latest npm CLI
+ * version within a bounded startup budget before registering the provider.
+ * Warm starts with an existing cache skip waiting and register immediately (0ms).
+ */
+export async function bootstrapExtension(
+  pi: ExtensionAPI,
+  deps: BootstrapExtensionDeps = {}
+): Promise<void> {
+  const doHasCachedCatalog = deps.hasCachedCatalog ?? (() => hasCachedCatalog());
+  const doHasCliVersionCache = deps.hasCliVersionCache ?? (() => hasCliVersionCache());
+  const doRefreshCatalog = deps.refreshCatalog ?? ((force?: boolean) => refreshCatalog(force));
+  const doRefreshCliVersion = deps.refreshCliVersion ?? ((force?: boolean) => refreshCliVersion(force));
+  const budgetMs = deps.startupTimeoutMs ?? COLD_START_SYNC_BUDGET_MS;
+
+  const coldTasks: Promise<unknown>[] = [];
+  if (!doHasCliVersionCache()) {
+    coldTasks.push(doRefreshCliVersion(false).catch(() => {}));
+  }
+  if (!doHasCachedCatalog()) {
+    coldTasks.push(doRefreshCatalog(false).catch(() => {}));
+  }
+
+  if (coldTasks.length > 0 && budgetMs > 0) {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all(coldTasks),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, budgetMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  registerCommandCodeGoExtension(pi, deps);
+}
+
 export default async function (pi: ExtensionAPI): Promise<void> {
-  registerCommandCodeGoExtension(pi);
+  await bootstrapExtension(pi);
 }
